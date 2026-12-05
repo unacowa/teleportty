@@ -37,12 +37,11 @@ term.attachCustomKeyEventHandler((e) => {
   return true;
 });
 
-function decode(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
+// Output comes as raw bytes. The Rust side sends no more than xterm.js keeps
+// up with: it is told how much has been processed (`pty_ack`), this often.
+const ACK_EVERY = 64 * 1024;
+// the channel of the current start (what is left of an earlier one is not reported)
+let feed = null;
 
 // A pane on another machine whose command failed there (or whose connection
 // broke, with `[ssh] reconnect = false`) stays in place: Enter starts it again.
@@ -112,7 +111,19 @@ function start() {
   // a channel numbers its messages: each start needs a new one (the Rust
   // side keeps it over the reconnections of a pane on another machine)
   const onData = new Channel();
-  onData.onmessage = (b64) => term.write(decode(b64));
+  let done = 0; // bytes processed and not yet reported
+  feed = onData;
+  onData.onmessage = (buf) => {
+    const data = new Uint8Array(buf);
+    term.write(data, () => {
+      if (feed !== onData) return;
+      done += data.length;
+      if (done >= ACK_EVERY) {
+        invoke("pty_ack", { n: done });
+        done = 0;
+      }
+    });
+  };
   invoke("pty_start", { onData, cols: term.cols, rows: term.rows })
     .then(() => invoke("pane_link")).then(setLink)
     .catch((e) => term.write(`\r\n[teleportty] ${e}\r\n`));

@@ -43,10 +43,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use base64::Engine;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::webview::WebviewBuilder;
 use tauri::window::WindowBuilder;
 use tauri::{
@@ -302,6 +301,8 @@ struct PtyHandle {
     /// which start of the pane's command this is (a pane may be started again
     /// while the thread of an earlier start is still winding down)
     serial: u64,
+    /// the output side: the page's channel and what it has not processed yet
+    out: Out,
 }
 
 /// Where the connection of a pane on another machine stands.
@@ -319,7 +320,7 @@ enum LinkState {
 struct Link {
     host: String,
     /// the page's channel for output; one for all the attempts
-    on_data: Channel<String>,
+    out: Out,
     cols: u16,
     rows: u16,
     state: LinkState,
@@ -2008,8 +2009,162 @@ fn quit(app: &AppHandle) {
 
 // ---------------------------------------------------------------- PTY
 
-fn b64(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(bytes)
+// Output goes to the pane's page over a channel, as raw bytes, and the page
+// reports how much of it xterm.js has processed (`pty_ack`). The thread that
+// reads the pty stops reading while too much is on its way or waiting in the
+// page: the page's backlog stays small, whatever the program prints (xterm.js
+// keeps what it has not parsed in memory, several bytes for each byte, and
+// throws away what comes in beyond 50 MB). What the program prints meanwhile
+// waits on the other side of the pty (in the kernel, and in `zmx attach`,
+// which keeps taking output from its session when its terminal does not).
+
+/// The reader stops when more than this many bytes are sent and not yet
+/// acknowledged, ...
+///
+/// (The page takes in what was sent once for each frame it draws, so the
+/// difference between the two marks is what it can show per frame. Measured
+/// with a pane of 3840x2160 drawn in software, about 8 frames a second, and
+/// a program printing 19 MB/s for 4 s: with 1 MiB / 256 KiB the pane was up
+/// to date 8.4 s after the program ended, with 2 MiB / 512 KiB 3.6 s, with
+/// 4 MiB / 1 MiB 1.1 s, with 8 MiB / 2 MiB 0.6 s; all with the longer
+/// parser slice of ui/vendor/PATCHES.md, without it 17.7 s. The page needs
+/// 4 to 7 bytes of memory for each byte that waits in it.)
+const FLOW_HIGH: usize = 4 << 20;
+/// ... and goes on when the page has brought it down to this.
+const FLOW_LOW: usize = 1 << 20;
+/// While it waits, the reader looks this often whether its pane is still there.
+const FLOW_CHECK: Duration = Duration::from_millis(200);
+/// No acknowledgement at all for this long: the page is not processing
+/// output (it crashed or hangs), or its acknowledgements got lost. What is in
+/// flight is written off and reading goes on, so that a pane cannot stay
+/// stuck: at most `FLOW_HIGH` bytes more for each such wait.
+const FLOW_STALL: Duration = Duration::from_secs(10);
+/// Output that follows a message by less than this is gathered until then
+/// and sent as one message (a pty hands out about 4 kB for each read; a
+/// program that prints a lot would mean thousands of messages a second).
+/// Output after a pause is sent at once.
+const GATHER: Duration = Duration::from_millis(4);
+/// the largest message
+const CHUNK: usize = 128 << 10;
+
+/// How much of a pane's output is sent and not yet processed by its page.
+struct Flow {
+    state: Mutex<FlowState>,
+    acked: std::sync::Condvar,
+}
+
+struct FlowState {
+    in_flight: usize,
+    last_ack: Instant,
+}
+
+impl Flow {
+    fn new() -> Flow {
+        Flow {
+            state: Mutex::new(FlowState { in_flight: 0, last_ack: Instant::now() }),
+            acked: std::sync::Condvar::new(),
+        }
+    }
+
+    fn sent(&self, n: usize) {
+        self.state.lock().unwrap().in_flight += n;
+    }
+
+    /// The page has processed `n` bytes more. (More than is in flight: an
+    /// acknowledgement for bytes that were written off; it counts for nothing.)
+    fn ack(&self, n: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.in_flight = state.in_flight.saturating_sub(n);
+        state.last_ack = Instant::now();
+        if state.in_flight <= FLOW_LOW {
+            self.acked.notify_all();
+        }
+    }
+
+    /// Wait until more may be sent. `alive` is asked every `FLOW_CHECK`
+    /// (without the lock of the flow held); false when it said no.
+    fn wait(&self, alive: impl Fn() -> bool) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.in_flight <= FLOW_HIGH {
+            return true;
+        }
+        let mut since = Instant::now();
+        let mut last_ack = state.last_ack;
+        loop {
+            state = self.acked.wait_timeout(state, FLOW_CHECK).unwrap().0;
+            if state.in_flight <= FLOW_LOW {
+                return true;
+            }
+            if state.last_ack != last_ack {
+                (last_ack, since) = (state.last_ack, Instant::now());
+            } else if since.elapsed() >= FLOW_STALL {
+                state.in_flight = 0;
+                return true;
+            }
+            drop(state);
+            if !alive() {
+                return false;
+            }
+            state = self.state.lock().unwrap();
+        }
+    }
+}
+
+/// Where the output of a terminal pane goes: the channel of its page (one
+/// for each `pty_start`), with the count of what the page has not processed.
+#[derive(Clone)]
+struct Out {
+    on_data: Channel<InvokeResponseBody>,
+    flow: Arc<Flow>,
+}
+
+impl Out {
+    fn new(on_data: Channel<InvokeResponseBody>) -> Out {
+        Out { on_data, flow: Arc::new(Flow::new()) }
+    }
+
+    /// False: the page is gone.
+    fn send(&self, bytes: &[u8]) -> bool {
+        self.flow.sent(bytes.len());
+        self.on_data.send(InvokeResponseBody::Raw(bytes.to_vec())).is_ok()
+    }
+}
+
+/// A handle on a pty to ask `readable` with: one of its own, because the
+/// pane's is closed when the pane goes, while its thread may still be reading.
+#[cfg(target_os = "linux")]
+type PollFd = std::os::fd::OwnedFd;
+#[cfg(not(target_os = "linux"))]
+type PollFd = ();
+
+#[cfg(target_os = "linux")]
+fn poll_fd(master: &dyn MasterPty) -> Option<PollFd> {
+    let fd = master.as_raw_fd()?;
+    // (the fd is open: `master` holds it)
+    unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn poll_fd(_master: &dyn MasterPty) -> Option<PollFd> {
+    None
+}
+
+/// Is there something to read on `fd` within `wait`? (Also true when the
+/// other side is closed: the read that follows tells.)
+#[cfg(target_os = "linux")]
+fn readable(fd: Option<&PollFd>, wait: Duration) -> bool {
+    use std::os::fd::AsRawFd;
+    let Some(fd) = fd else { return false };
+    let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // (rounded up: a wait of 0 ms would spin until the time is over)
+    let ms = wait.as_micros().div_ceil(1000).min(1000) as libc::c_int;
+    unsafe { libc::poll(&mut p, 1, ms) > 0 }
+}
+
+/// (Without it nothing is gathered: every read is sent as it comes.)
+#[cfg(not(target_os = "linux"))]
+fn readable(_fd: Option<&PollFd>, _wait: Duration) -> bool {
+    false
 }
 
 fn pty_size(cols: u16, rows: u16) -> PtySize {
@@ -2077,10 +2232,10 @@ fn reason_of(output: &[u8]) -> String {
 }
 
 impl Link {
-    fn new(host: String, on_data: Channel<String>, cols: u16, rows: u16, now: Instant) -> Link {
+    fn new(host: String, out: Out, cols: u16, rows: u16, now: Instant) -> Link {
         Link {
             host,
-            on_data,
+            out,
             cols,
             rows,
             state: LinkState::Waiting,
@@ -2209,16 +2364,16 @@ fn link_run(app: AppHandle, rx: std::sync::mpsc::Receiver<()>) {
             let shared = app.state::<Shared>();
             let mut inner = shared.0.lock().unwrap();
             let woken = if passed > wait + ASLEEP { inner.hurry(None, mono) } else { Vec::new() };
-            let starts: Vec<(u32, Channel<String>, u16, u16)> = inner
+            let starts: Vec<(u32, Out, u16, u16)> = inner
                 .take_due(mono)
                 .into_iter()
-                .filter_map(|id| inner.links.get(&id).map(|l| (id, l.on_data.clone(), l.cols, l.rows)))
+                .filter_map(|id| inner.links.get(&id).map(|l| (id, l.out.clone(), l.cols, l.rows)))
                 .collect();
             (woken, starts)
         };
-        for (id, on_data, cols, rows) in starts {
+        for (id, out, cols, rows) in starts {
             changed.push(id);
-            if let Err(e) = pty_spawn(&app, id, on_data, cols, rows) {
+            if let Err(e) = pty_spawn(&app, id, out, cols, rows) {
                 if let Some(link) = app.state::<Shared>().0.lock().unwrap().links.get_mut(&id) {
                     link.lost(e, Instant::now());
                 }
@@ -2266,11 +2421,13 @@ fn pty_start(
     app: AppHandle,
     webview: Webview,
     state: State<Shared>,
-    on_data: Channel<String>,
+    on_data: Channel<InvokeResponseBody>,
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
     let id = pane_id(&webview)?;
+    // (a new channel: nothing is in flight on it)
+    let out = Out::new(on_data);
     let (host, old) = {
         let mut inner = state.0.lock().unwrap();
         let host = match inner.find(id) {
@@ -2286,12 +2443,12 @@ fn pty_start(
         let _ = old.killer.kill(); // the page was reloaded
     }
     if host == local_host() {
-        return pty_spawn(&app, id, on_data, cols, rows);
+        return pty_spawn(&app, id, out, cols, rows);
     }
     if !host_ok(&host) {
         return Err(format!("host name not accepted: {host}"));
     }
-    state.0.lock().unwrap().links.insert(id, Link::new(host, on_data, cols, rows, Instant::now()));
+    state.0.lock().unwrap().links.insert(id, Link::new(host, out, cols, rows, Instant::now()));
     link_wake();
     emit_links(&app, &[id]);
     Ok(())
@@ -2299,7 +2456,7 @@ fn pty_start(
 
 /// Run the command of terminal pane `id` in a new pty: `zmx attach` here,
 /// or ssh running it on the pane's host (one attempt of its link).
-fn pty_spawn(app: &AppHandle, id: u32, on_data: Channel<String>, cols: u16, rows: u16) -> Result<(), String> {
+fn pty_spawn(app: &AppHandle, id: u32, out: Out, cols: u16, rows: u16) -> Result<(), String> {
     let (host, session, cwd) = {
         let shared = app.state::<Shared>();
         let mut inner = shared.0.lock().unwrap();
@@ -2385,7 +2542,9 @@ fn pty_spawn(app: &AppHandle, id: u32, on_data: Channel<String>, cols: u16, rows
         killer: child.clone_killer(),
         master: pair.master,
         serial: 0,
+        out: out.clone(),
     };
+    let fd = poll_fd(handle.master.as_ref());
     let serial = {
         let shared = app.state::<Shared>();
         let mut inner = shared.0.lock().unwrap();
@@ -2405,42 +2564,84 @@ fn pty_spawn(app: &AppHandle, id: u32, on_data: Channel<String>, cols: u16, rows
     // What the ssh of an attempt says first is held back for a moment (see `HOLD`).
     let held: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(remote.then(Vec::new)));
     std::thread::spawn(move || {
-        let mut buf = [0u8; 65536];
+        // is this still the pane's pty (not closed, not started again)?
+        let current = || app.state::<Shared>().0.lock().unwrap().ptys.get(&id).is_some_and(|p| p.serial == serial);
+        let mut buf = vec![0u8; CHUNK];
+        let mut sent_at: Option<Instant> = None;
+        // The pane was closed or started again, or its page is gone: what
+        // the command still prints is read and dropped until it has ended
+        // (told to end, it may print something more, and it must not be left
+        // waiting on a pty that nobody reads).
+        let mut dropped = false;
         loop {
-            match reader.read(&mut buf) {
+            // the page has enough for now: leave the rest in the pty
+            if !dropped && !out.flow.wait(current) {
+                dropped = true;
+            }
+            let mut n = match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let mut holding = held.lock().unwrap();
-                    if let Some(kept) = holding.as_mut() {
-                        if kept.is_empty() {
-                            let (held, on_data, app) = (held.clone(), on_data.clone(), app.clone());
-                            std::thread::spawn(move || {
-                                std::thread::sleep(HOLD);
-                                let Some(kept) = held.lock().unwrap().take() else { return };
-                                // still running: the connection is there (or ssh is asking something)
-                                let _ = on_data.send(b64(&kept));
-                                {
-                                    let shared = app.state::<Shared>();
-                                    let mut inner = shared.0.lock().unwrap();
-                                    if !inner.ptys.get(&id).is_some_and(|p| p.serial == serial) {
-                                        return;
-                                    }
-                                    inner.cwd.remove(&id);
-                                    if let Some(link) = inner.links.get_mut(&id) {
-                                        link.state = LinkState::Up;
-                                        link.since = Instant::now();
-                                        link.was_up = true;
-                                        link.reason.clear();
-                                    }
-                                }
-                                emit_links(&app, &[id]);
-                            });
-                        }
-                        kept.extend_from_slice(&buf[..n]);
-                    } else if on_data.send(b64(&buf[..n])).is_err() {
+                Ok(n) => n,
+            };
+            if dropped {
+                continue;
+            }
+            // in the middle of a lot of output: gather it for a moment
+            let mut ended = false;
+            if let Some(until) = sent_at.map(|t| t + GATHER) {
+                while n < buf.len() {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() || !readable(fd.as_ref(), left) {
                         break;
                     }
+                    match reader.read(&mut buf[n..]) {
+                        Ok(0) | Err(_) => {
+                            ended = true;
+                            break;
+                        }
+                        Ok(more) => n += more,
+                    }
                 }
+            }
+            {
+                let mut holding = held.lock().unwrap();
+                if let Some(kept) = holding.as_mut() {
+                    if kept.is_empty() {
+                        let (held, out, app) = (held.clone(), out.clone(), app.clone());
+                        std::thread::spawn(move || {
+                            std::thread::sleep(HOLD);
+                            {
+                                // (sent with the lock held: what is read next comes after it)
+                                let mut holding = held.lock().unwrap();
+                                let Some(kept) = holding.take() else { return };
+                                // still running: the connection is there (or ssh is asking something)
+                                out.send(&kept);
+                            }
+                            {
+                                let shared = app.state::<Shared>();
+                                let mut inner = shared.0.lock().unwrap();
+                                if !inner.ptys.get(&id).is_some_and(|p| p.serial == serial) {
+                                    return;
+                                }
+                                inner.cwd.remove(&id);
+                                if let Some(link) = inner.links.get_mut(&id) {
+                                    link.state = LinkState::Up;
+                                    link.since = Instant::now();
+                                    link.was_up = true;
+                                    link.reason.clear();
+                                }
+                            }
+                            emit_links(&app, &[id]);
+                        });
+                    }
+                    kept.extend_from_slice(&buf[..n]);
+                } else if out.send(&buf[..n]) {
+                    sent_at = Some(Instant::now());
+                } else {
+                    dropped = true;
+                }
+            }
+            if ended {
+                break;
             }
         }
         let (code, signal) = match child.wait() {
@@ -2489,7 +2690,7 @@ fn pty_spawn(app: &AppHandle, id: u32, on_data: Channel<String>, cols: u16, rows
                 emit_status(&app, id);
                 // what ssh said is for the user to read
                 if let Some(kept) = kept.filter(|k| !k.is_empty()) {
-                    let _ = on_data.send(b64(&kept));
+                    out.send(&kept);
                 }
                 emit_tabs(&app);
                 let _ = app.emit_to(
@@ -2501,6 +2702,21 @@ fn pty_spawn(app: &AppHandle, id: u32, on_data: Channel<String>, cols: u16, rows
         }
     });
     Ok(())
+}
+
+/// The page of a terminal pane has processed `n` bytes more of its output.
+#[tauri::command]
+fn pty_ack(webview: Webview, state: State<Shared>, n: usize) {
+    let Ok(id) = pane_id(&webview) else { return };
+    let flow = {
+        let inner = state.0.lock().unwrap();
+        // (a pane on another machine that waits for its connection has no pty)
+        let out = inner.ptys.get(&id).map(|p| &p.out).or_else(|| inner.links.get(&id).map(|l| &l.out));
+        out.map(|o| o.flow.clone())
+    };
+    if let Some(flow) = flow {
+        flow.ack(n);
+    }
 }
 
 #[tauri::command]
@@ -3831,7 +4047,7 @@ fn main() {
     }
     builder
         .invoke_handler(tauri::generate_handler![
-            pty_start, pty_write, pty_resize, pane_link, link_retry, pane_focused, pane_state, get_tabs, action, refocus,
+            pty_start, pty_ack, pty_write, pty_resize, pane_link, link_retry, pane_focused, pane_state, get_tabs, action, refocus,
             dash_info, dash_sessions, dash_open, dash_kill, open_pane, palette_close, pane_info, pane_attention, pane_title,
             pane_status, palette_box,
             win_list, win_open, win_new, win_rename, win_delete, tab_move,
@@ -3892,8 +4108,44 @@ mod tests {
         assert_eq!(reason_of(b""), "");
     }
 
+    #[test]
+    fn flow_holds_the_reader_back() {
+        let flow = Arc::new(Flow::new());
+        // below the high mark: no waiting
+        flow.sent(FLOW_HIGH);
+        assert!(flow.wait(|| panic!("not asked")));
+        // above it: until the page has brought it down to the low mark
+        flow.sent(1);
+        let page = {
+            let flow = flow.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                flow.ack(FLOW_HIGH - FLOW_LOW); // (one byte short of the low mark)
+                std::thread::sleep(Duration::from_millis(50));
+                flow.ack(1);
+            })
+        };
+        let start = Instant::now();
+        assert!(flow.wait(|| true));
+        assert!(start.elapsed() >= Duration::from_millis(90));
+        assert_eq!(flow.state.lock().unwrap().in_flight, FLOW_LOW);
+        page.join().unwrap();
+        // more acknowledged than is in flight counts for nothing
+        flow.ack(usize::MAX);
+        assert_eq!(flow.state.lock().unwrap().in_flight, 0);
+    }
+
+    #[test]
+    fn flow_lets_go_when_the_pane_is_gone() {
+        let flow = Flow::new();
+        flow.sent(FLOW_HIGH + 1);
+        let start = Instant::now();
+        assert!(!flow.wait(|| false));
+        assert!(start.elapsed() < FLOW_STALL);
+    }
+
     fn link(host: &str, now: Instant) -> Link {
-        Link::new(host.into(), Channel::new(|_| Ok(())), 80, 24, now)
+        Link::new(host.into(), Out::new(Channel::new(|_| Ok(()))), 80, 24, now)
     }
 
     #[test]
