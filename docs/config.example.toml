@@ -1,0 +1,38 @@
+# teleportty settings. Put this at ~/.config/teleportty/config.toml (TELEPORTTY_CONFIG names another place).
+# Read at start. For this machine only; never shared.
+# A wrong line is ignored (only that entry), and the reason is printed on stderr at start.
+
+[keys]
+# "key" = "action". Laid over the defaults. "none" takes a default away.
+# key    : ctrl / alt / shift with a letter, a digit, f1-f12, tab, pageup, pagedown, left, right, up, down
+#          (ctrl or alt is required; f1-f12 may stand alone)
+# action : new_tab / close_tab / quit / palette / dashboard
+#          next_tab / previous_tab / last_tab / goto_tab N
+#          new_split right|down / goto_split left|right|up|down
+#
+# "ctrl+shift+d" = "new_split right"
+# "ctrl+tab"     = "none"
+
+[theme]
+# The other colours (tab bar and so on) are derived from these three. Write #rrggbb.
+# background = "#0f1011"
+# foreground = "#ededef"
+# accent     = "#8fa6ff"
+
+[font]
+# The terminal's text. family is the name of an installed font (shown in monospace if it is missing). size is 6 to 72.
+# family = "Hack"
+# size   = 13
+
+[terminal]
+# The command a new session starts with. Without it: the login shell ($SHELL).
+# No effect on sessions that already exist. On another machine it is used if it exists there, else the login shell.
+# command = "zsh -l"        # or ["zsh", "-l"]
+
+[update]
+# A little after start, and then once a day, teleportty asks the release server
+# whether there is a newer version. Finding one only shows a note in the tab bar;
+# it is downloaded and installed only when you run the update action. The file is
+# checked against the public key built into the program. There is no automatic restart.
+# false: never ask.
+# check = false

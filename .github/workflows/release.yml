@@ -1,0 +1,69 @@
+# A tag v1.2.3 builds the Linux executable, signs it, and publishes a release
+# with the four files the installer and the updater expect.
+#
+# Secrets needed in the repository:
+#   TAURI_SIGNING_PRIVATE_KEY           the content of the release key file (~/.tauri/teleportty.key)
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  its password (leave unset if the key has none)
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write   # to create the release
+
+jobs:
+  linux:
+    # the oldest Ubuntu with WebKitGTK 4.1: the executable then runs on any
+    # distribution with glibc >= 2.35
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag must be the version in the sources
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -q "^version = \"$version\"\$" src-tauri/Cargo.toml
+          grep -q "\"version\": \"$version\"" src-tauri/tauri.conf.json
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        working-directory: src-tauri
+        run: cargo build --release --locked
+
+      - name: Collect
+        run: |
+          mkdir dist
+          cp src-tauri/target/release/teleportty dist/teleportty-x86_64-linux
+          cp install.sh dist/install.sh
+
+      # only its `signer` command is used; the app itself is built by cargo above
+      - name: Install tauri-cli (for signing)
+        run: cargo install tauri-cli --version "^2.13" --locked
+
+      - name: Sign
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          # reads the key from TAURI_SIGNING_PRIVATE_KEY; writes dist/teleportty-x86_64-linux.sig
+          cargo tauri signer sign --password "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" dist/teleportty-x86_64-linux >/dev/null
+          test -s dist/teleportty-x86_64-linux.sig
+
+      - name: latest.json
+        run: sh scripts/latest-json.sh "$VERSION" dist/teleportty-x86_64-linux.sig > dist/latest.json
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes \
+            dist/teleportty-x86_64-linux dist/teleportty-x86_64-linux.sig dist/latest.json dist/install.sh

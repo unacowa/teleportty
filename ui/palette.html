@@ -1,0 +1,236 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="tokens.css">
+<style>
+  /* The launcher: laid over the panes. Everything that can be opened or done is a row; rows show their key. */
+  html, body { background: transparent; }
+  #scrim { position: absolute; inset: 0; background: rgba(0,0,0,.45); }
+  #pal { position: absolute; left: 50%; top: 104px; transform: translateX(-50%); width: min(672px, calc(100vw - 32px));
+         max-height: calc(100vh - 136px); display: flex; flex-direction: column; background: var(--bg2);
+         border-radius: 12px; box-shadow: 0 0 0 1px var(--line), 0 24px 64px rgba(0,0,0,.6), 0 2px 8px rgba(0,0,0,.4); }
+  #q { height: 48px; flex: none; width: 100%; padding: 0 16px; font: 16px/24px var(--ui); color: var(--text1);
+       background: transparent; border: 0; outline: 0; box-shadow: inset 0 -1px 0 var(--line); caret-color: var(--accent); }
+  #q::placeholder { color: var(--text3); }
+  #list { overflow-y: auto; padding-bottom: 4px; min-height: 0; }
+  .grp { height: 32px; display: flex; align-items: flex-end; padding: 0 16px 4px; color: var(--text3); font-size: 12px; line-height: 16px; }
+  .row { height: 36px; display: flex; align-items: center; gap: 12px; padding: 0 12px; margin: 0 4px;
+         border-radius: var(--r); color: var(--text1); cursor: default; }
+  .row .t { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .sub { color: var(--text2); margin-left: 8px; }
+  .row .m { color: var(--text3); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .row .ic { width: 8px; text-align: center; color: var(--text2); flex: none; }
+  .row.on { background: var(--bg3); }
+  .row kbd { background: var(--bg3); }
+  .row.on kbd { background: var(--bg1); }
+  .row.danger .t { color: var(--danger); }
+  #foot { height: 36px; flex: none; box-shadow: inset 0 1px 0 var(--line); display: flex; align-items: center; gap: 16px;
+          padding: 0 16px; color: var(--text2); font-size: 12px; white-space: nowrap; overflow: hidden; }
+  #foot kbd { background: var(--bg3); }
+  #foot .grow { flex: 1; }
+  #msg { color: var(--danger); overflow: hidden; text-overflow: ellipsis; }
+</style>
+</head>
+<body>
+<div id="scrim"></div>
+<div id="pal">
+  <input id="q" placeholder="Session, host, URL, action" autocomplete="off" spellcheck="false">
+  <div id="list"></div>
+  <div id="foot">
+    <span><kbd>↑</kbd> <kbd>↓</kbd>&ensp;Select</span><span><kbd>↵</kbd>&ensp;Open</span><span><kbd>Shift ↵</kbd>&ensp;Open in a split to the right</span>
+    <span><kbd>Ctrl ⌫</kbd>&ensp;End session</span><span id="msg"></span><span class="grow"></span><span><kbd>Esc</kbd>&ensp;Close</span>
+  </div>
+</div>
+<script>
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+const $ = (id) => document.getElementById(id);
+const q = $("q"), list = $("list"), msg = $("msg");
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+};
+
+let info = { local: "", hosts: [], open: [] };
+let sessions = [];      // {host, name, created, access, clients}
+let failed = [];        // hosts that did not answer
+let items = [];         // the rows shown, in order
+let sel = 0;
+let loadId = 0;
+
+// the keys as set by the user (config.toml), for display
+const KEYS = (window.__TELEPORTTY || {}).keys || {};
+// The app's actions that make sense from here (label, action, arg).
+const ACTIONS = [
+  ["Split right", "new_split", "right"],
+  ["Split down", "new_split", "down"],
+  ["New tab (this machine)", "new_tab", ""],
+  ["Next tab", "next_tab", ""],
+  ["Previous tab", "previous_tab", ""],
+  ["List all sessions", "dashboard", ""],
+  ["Close tab (ends its sessions)", "close_tab", ""],
+  ["Quit teleportty (sessions keep running)", "quit", ""],
+];
+
+// the self-update (update.rs): its rows are there only when there is something to do
+let upd = { state: "none", version: "" };
+function updateActions() {
+  const v = "v" + upd.version;
+  if (upd.state === "available") return [[`Update to ${v}`, "update_install", ""]];
+  if (upd.state === "failed") return [[`Update to ${v} (try again)`, "update_install", ""]];
+  if (upd.state === "ready") return [[`Restart to apply the update (${v}; sessions keep running)`, "update_restart", ""]];
+  return [];
+}
+
+function when(t) {
+  if (!t) return "";
+  const d = new Date(t * 1000), now = new Date(), p = (n) => String(n).padStart(2, "0");
+  const days = Math.floor((now - d) / 86400000);
+  if (d.toDateString() === now.toDateString()) return `${p(d.getHours())}:${p(d.getMinutes())}`;
+  if (days < 7) return `${Math.max(days, 1)}d ago`;
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+const hostOk = (h) => /^[A-Za-z0-9_.@:\[\]%-]+$/.test(h) && !h.startsWith("-");
+const nameOk = (n) => /^[A-Za-z0-9_.-]+$/.test(n) && !n.startsWith("-");
+const isOpen = (h, n) => info.open.some(([oh, on]) => oh === h && on === n);
+
+function build() {
+  const text = q.value.trim();
+  const toks = text.split(/\s+/).filter(Boolean);
+  const has = (s) => toks.every((t) => s.toLowerCase().includes(t.toLowerCase()));
+  const out = [];
+  const group = (title, rows) => { if (rows.length) out.push({ group: title }, ...rows); };
+
+  // sessions: the ones in use first, then the most recently used
+  const found = sessions.filter((s) => has(s.host + " " + s.name)).sort((a, b) =>
+    (isOpen(b.host, b.name) - isOpen(a.host, a.name)) || ((b.access || b.created) - (a.access || a.created)));
+  group("Sessions", found.map((s) => ({
+    kind: "session", host: s.host, name: s.name, st: isOpen(s.host, s.name) ? "ok" : "off",
+    label: s.name, sub: s.host, sub2: isOpen(s.host, s.name) ? "open" : "",
+    meta: s.access ? "used " + when(s.access) : "created " + when(s.created),
+  })));
+
+  // new things
+  const fresh = [];
+  // the typed text taken as the name of a host not seen before (a guess)
+  const guess = [];
+  // something with a dot or a scheme is most likely a site: offer that first
+  if (toks.length === 1 && (/^https?:\/\//.test(text) || /^[^\s.]+\.[^\s]+$/.test(text))) {
+    const url = /^https?:\/\//.test(text) ? text : "https://" + text;
+    fresh.push({ kind: "url", url, st: "site", label: url, sub2: "open as a site" });
+  }
+  for (const h of info.hosts) {
+    if (!text || has("New session " + h)) fresh.push({ kind: "new", host: h, name: "", ic: "+", label: "New session", sub: h });
+  }
+  if (toks.length >= 1 && toks.length <= 2 && hostOk(toks[0])) {
+    const [h, n] = toks;
+    const known = info.hosts.includes(h);
+    if (!n && !known && !fresh.some((f) => f.kind === "new")) guess.push({ kind: "new", host: h, name: "", ic: "+", label: "New session", sub: h, sub2: "new host" });
+    if (n && nameOk(n) && !sessions.some((s) => s.host === h && s.name === n)) {
+      (known ? fresh : guess).push({ kind: "new", host: h, name: n, ic: "+", label: `Create session ${n} and open it`, sub: h, sub2: known ? "" : "new host" });
+    }
+  }
+  group("Open new", fresh);
+
+  group("Actions", updateActions().concat(ACTIONS).filter(([label]) => has(label)).map(([label, name, arg]) =>
+    ({ kind: "action", name, arg, ic: "›", label, key: KEYS[arg ? name + " " + arg : name], danger: name === "close_tab" })));
+
+  // last: with the same words an action above is the likelier meaning
+  group("New host", guess);
+
+  for (const h of failed) {
+    if (!text || has(h)) out.push({ group: `${h}: could not get the list of sessions` });
+  }
+  items = out;
+  const rows = items.filter((i) => !i.group);
+  sel = Math.min(sel, Math.max(rows.length - 1, 0));
+  render();
+}
+
+function render() {
+  list.textContent = "";
+  let n = 0;
+  for (const it of items) {
+    if (it.group) { list.appendChild(el("div", "grp", it.group)); continue; }
+    const idx = n++;
+    const row = el("div", "row" + (idx === sel ? " on" : "") + (it.danger ? " danger" : ""));
+    row.appendChild(it.st ? el("span", "st " + it.st) : el("span", "ic", it.ic || ""));
+    const t = el("span", "t", it.label);
+    if (it.sub) t.appendChild(el("span", "sub id", it.sub));
+    if (it.sub2) t.appendChild(el("span", "sub", it.sub2));
+    row.appendChild(t);
+    if (it.meta) row.appendChild(el("span", "m", it.meta));
+    if (it.key) row.appendChild(el("kbd", "", it.key));
+    else if (idx === sel) row.appendChild(el("kbd", "", "↵"));
+    row.addEventListener("mousemove", () => { if (sel !== idx) { sel = idx; render(); } });
+    row.addEventListener("click", (e) => run(it, e.shiftKey ? "right" : "tab"));
+    list.appendChild(row);
+    if (idx === sel) row.scrollIntoView({ block: "nearest" });
+  }
+}
+
+const current = () => items.filter((i) => !i.group)[sel];
+const fail = (e) => { msg.textContent = String(e); };
+
+function run(it, place) {
+  if (!it) return;
+  msg.textContent = it.host && it.host !== info.local ? "Connecting…" : "";
+  if (it.kind === "action") return invoke("action", { name: it.name, arg: it.arg }).catch(fail);
+  const args = it.kind === "url"
+    ? { kind: "url", host: "", session: "", url: it.url, place }
+    : { kind: "terminal", host: it.host, session: it.name, url: "", place };
+  invoke("open_pane", args).catch(fail);
+}
+
+function kill(it) {
+  if (!it || it.kind !== "session") return;
+  invoke("dash_kill", { host: it.host, session: it.name }).catch(fail).finally(load);
+}
+
+async function load() {
+  const id = ++loadId;
+  info = await invoke("dash_info");
+  if (id !== loadId) return;
+  failed = [];
+  sessions = sessions.filter((s) => info.hosts.includes(s.host));  // keep the last known list while refreshing
+  build();
+  for (const host of info.hosts) {
+    invoke("dash_sessions", { host }).then((rows) => {
+      if (id !== loadId) return;
+      sessions = sessions.filter((s) => s.host !== host).concat(rows.map(([name, s]) => ({ host, name, ...s })));
+      build();
+    }).catch(() => {
+      if (id !== loadId) return;
+      sessions = sessions.filter((s) => s.host !== host);
+      failed.push(host);
+      build();
+    });
+  }
+}
+
+q.addEventListener("input", () => { sel = 0; msg.textContent = ""; build(); });
+window.addEventListener("keydown", (e) => {
+  const rows = items.filter((i) => !i.group).length;
+  if (e.isComposing) return;
+  if (e.key === "Escape") { e.preventDefault(); invoke("palette_close"); }
+  else if (e.key === "ArrowDown") { e.preventDefault(); sel = rows ? (sel + 1) % rows : 0; render(); }
+  else if (e.key === "ArrowUp") { e.preventDefault(); sel = rows ? (sel + rows - 1) % rows : 0; render(); }
+  else if (e.key === "Enter") { e.preventDefault(); run(current(), e.shiftKey ? "right" : "tab"); }
+  else if (e.key === "Backspace" && e.ctrlKey) { e.preventDefault(); kill(current()); }
+}, true);
+$("scrim").addEventListener("mousedown", () => invoke("palette_close"));
+window.addEventListener("focus", () => q.focus());
+
+listen("update", (e) => { upd = e.payload; build(); });
+invoke("get_update").then((u) => { upd = u; build(); });
+
+// shown again: start clean, with fresh data
+listen("palette_open", () => { q.value = ""; sel = 0; msg.textContent = ""; q.focus(); load(); });
+load();
+</script>
+</body>
+</html>

@@ -1,0 +1,160 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="tokens.css">
+<style>
+  /* The full list: for looking over every session and tidying up. Opened from the palette. */
+  html, body { overflow: auto; }
+  #ring { position: fixed; inset: 0; pointer-events: none; }
+  body.focused #ring { box-shadow: inset 0 0 0 2px var(--accent); }
+  main { max-width: 896px; margin: 0 auto; padding: 24px 32px; }
+  h2 { font-size: 12px; line-height: 16px; font-weight: 400; color: var(--text3); margin: 24px 0 8px; }
+  button { font: inherit; color: var(--text1); background: var(--bg2); border: 0; border-radius: var(--r-in);
+           height: 28px; padding: 0 12px; cursor: pointer; white-space: nowrap; }
+  button:hover { background: var(--bg3); }
+  input { font: inherit; color: var(--text1); background: var(--bg1); border: 0; box-shadow: inset 0 0 0 1px var(--line);
+          border-radius: var(--r-in); height: 28px; padding: 0 8px; min-width: 0; }
+  input::placeholder { color: var(--text3); }
+  input:focus { outline: none; box-shadow: inset 0 0 0 2px var(--accent); }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .grow { flex: 1; }
+  table { border-collapse: collapse; width: 100%; }
+  td { padding: 0 8px; height: 32px; }
+  th { text-align: left; font-weight: 400; color: var(--text3); font-size: 12px; padding: 0 8px; height: 24px; }
+  tr.s { cursor: pointer; }
+  tr.s:hover { background: var(--bg2); }
+  td.host { color: var(--text2); font: 12px/16px var(--mono); }
+  td.time { color: var(--text2); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  td.note { color: var(--text3); white-space: nowrap; }
+  td.kill { text-align: right; width: 1%; }
+  td.kill button:hover { background: var(--danger); color: var(--bg0); }
+  tr.info td { color: var(--text3); }
+  #err { color: var(--danger); min-height: 20px; margin-top: 16px; }
+  #top { display: flex; justify-content: space-between; align-items: center; }
+</style>
+</head>
+<body>
+<main>
+  <div id="top">
+    <button id="local">+ New session (this machine)</button>
+    <button id="close">Close</button>
+  </div>
+
+  <h2>Sessions (click to open)</h2>
+  <table id="list"></table>
+  <div class="row" style="margin-top:10px">
+    <input id="host" class="grow" placeholder="host">
+    <span>/</span>
+    <input id="session" class="grow" placeholder="session (empty: a new one)">
+    <button id="add">+add</button>
+  </div>
+
+  <h2>Site</h2>
+  <div class="row">
+    <input id="url" class="grow" placeholder="any URL">
+    <button id="go">go</button>
+  </div>
+  <div id="err"></div>
+</main>
+<div id="ring"></div>
+<script>
+const { invoke } = window.__TAURI__.core;
+const $ = (id) => document.getElementById(id);
+const list = $("list");
+
+function open(kind, host, session, url) {
+  $("err").textContent = kind === "terminal" && host ? "Connecting…" : "";
+  invoke("dash_open", { kind, host: host || "", session: session || "", url: url || "" })
+    .catch((e) => { $("err").textContent = String(e); });
+}
+
+function row(cls, cells) {
+  const tr = document.createElement("tr");
+  tr.className = cls;
+  for (const [c, text] of cells) {
+    const td = document.createElement("td");
+    td.className = c;
+    td.textContent = text;
+    tr.appendChild(td);
+  }
+  return tr;
+}
+
+function when(t) {
+  if (!t) return "-";
+  const d = new Date(t * 1000), p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+async function load() {
+  const info = await invoke("dash_info");
+  const isOpen = (h, s) => info.open.some(([oh, os]) => oh === h && os === s);
+  list.textContent = "";
+  const head = document.createElement("thead");
+  const hr = document.createElement("tr");
+  for (const t of ["host", "session", "created", "last used", "", ""]) {
+    const th = document.createElement("th");
+    th.textContent = t;
+    hr.appendChild(th);
+  }
+  head.appendChild(hr);
+  list.appendChild(head);
+  const line = (host, text) => {
+    const tr = row("info", [["host", host], ["", text]]);
+    tr.lastChild.colSpan = 5;
+    return tr;
+  };
+  for (const host of info.hosts) {
+    const body = document.createElement("tbody");
+    body.appendChild(line(host, "Loading…"));
+    list.appendChild(body);
+    invoke("dash_sessions", { host }).then((sessions) => {
+      body.textContent = "";
+      if (!sessions.length) body.appendChild(line(host, "(no sessions)"));
+      for (const [name, s] of sessions) {
+        const tr = row("s", [["host", host], ["", name], ["time", when(s.created)], ["time", when(s.access)],
+                             ["note", isOpen(host, name) ? "open" : ""]]);
+        tr.addEventListener("click", () => open("terminal", host, name));
+        const td = document.createElement("td");
+        td.className = "kill";
+        const b = document.createElement("button");
+        b.textContent = "End";
+        b.addEventListener("click", (e) => {
+          e.stopPropagation();
+          b.disabled = true;
+          invoke("dash_kill", { host, session: name })
+            .catch((err) => { $("err").textContent = String(err); })
+            .finally(load);
+        });
+        td.appendChild(b);
+        tr.appendChild(td);
+        body.appendChild(tr);
+      }
+    }).catch((e) => {
+      body.textContent = "";
+      body.appendChild(line(host, String(e)));
+    });
+  }
+}
+
+$("local").addEventListener("click", () => open("terminal", "", ""));
+$("close").addEventListener("click", () => open("close"));
+const add = () => {
+  if (!$("host").value.trim()) { $("err").textContent = "Enter a host"; return; }
+  open("terminal", $("host").value, $("session").value);
+};
+const go = () => { if ($("url").value.trim()) open("url", "", "", $("url").value); };
+$("add").addEventListener("click", add);
+$("go").addEventListener("click", go);
+for (const id of ["host", "session"]) $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") add(); });
+$("url").addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+
+// coming back to the dashboard: the sessions may have changed meanwhile
+window.addEventListener("focus", () => { document.body.classList.add("focused"); invoke("pane_focused"); load(); });
+window.addEventListener("blur", () => document.body.classList.remove("focused"));
+if (document.hasFocus()) document.body.classList.add("focused");
+load();
+</script>
+</body>
+</html>

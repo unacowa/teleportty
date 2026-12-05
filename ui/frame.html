@@ -1,0 +1,123 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="tokens.css">
+<style>
+  /* One 40px row of chrome: tabs | state + the one primary action (open). */
+  html, body { background: var(--bg1); user-select: none; }
+  #bar { height: 40px; display: flex; align-items: center; padding: 0 8px; gap: 4px;
+         box-shadow: inset 0 -1px 0 var(--line); }
+  #tabs { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .tab { height: 28px; display: flex; align-items: center; gap: 8px; padding: 0 4px 0 12px;
+         border-radius: var(--r-in); color: var(--text2); min-width: 0; cursor: default; }
+  .tab:hover { background: var(--bg2); }
+  .tab.on { color: var(--text1); background: var(--bg3); }
+  .tab .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
+  .tab .host, .tab .n { color: var(--text3); }
+  /* asked for attention while not showing: accent bell mark, brighter name */
+  .tab.attn .name { color: var(--text1); font-weight: 500; }
+  .tab .bell { color: var(--accent); font-size: 12px; }
+  .grow { flex: 1; }
+  #sync { display: flex; align-items: center; gap: 8px; color: var(--text2); padding: 0 12px; white-space: nowrap; }
+  /* a newer version: a quiet note, a click starts the update */
+  #upd { height: 28px; display: none; align-items: center; padding: 0 8px; border-radius: var(--r-in);
+         color: var(--text2); white-space: nowrap; cursor: default; }
+  #upd.act:hover { background: var(--bg2); color: var(--text1); }
+  #upd.ready { color: var(--text1); }
+  #upd.failed { color: var(--danger); }
+  #open { height: 28px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px;
+          border-radius: var(--r-in); background: var(--bg2); color: var(--text1); cursor: default; white-space: nowrap; }
+  #open:hover { background: var(--bg3); }
+  #open kbd { background: var(--bg3); }
+</style>
+</head>
+<body>
+<div id="bar">
+  <div id="tabs"></div>
+  <div class="hit" id="new" title="New tab (this machine)" style="font-size:16px;color:var(--text2)">+</div>
+  <div class="grow"></div>
+  <div id="upd"></div>
+  <div id="sync"></div>
+  <div id="open">Open</div>
+</div>
+<script>
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+};
+// the keys as set by the user (config.toml), for display
+const KEYS = (window.__TELEPORTTY || {}).keys || {};
+if (KEYS.palette) $("open").appendChild(el("kbd", "", KEYS.palette));
+else $("open").style.paddingRight = "12px";
+const act = (name, arg) => invoke("action", { name, arg: arg || "" });
+
+function render(state) {
+  const tabs = $("tabs");
+  tabs.textContent = "";
+  state.tabs.forEach((t, i) => {
+    const tab = el("div", "tab" + (i === state.current ? " on" : ""));
+    const name = el("span", "name", t.title);
+    // the program's own title (it usually names the host) or else the host
+    if (t.note) name.appendChild(el("span", "host", " · " + t.note));
+    else if (t.host) name.appendChild(el("span", "host", " · " + t.host));
+    if (t.panes > 1) name.appendChild(el("span", "host", " · " + t.panes + " panes"));
+    // close = end the tab's sessions
+    const x = el("span", "hit", "×");
+    x.title = "Close (ends the sessions)";
+    x.addEventListener("mousedown", (e) => { e.stopPropagation(); act("close_tab", String(i + 1)); });
+    tab.append(el("span", "st " + t.state), name);
+    if (t.attention) { tab.classList.add("attn"); tab.appendChild(el("span", "bell", "◆")); }
+    if (i < 9) tab.appendChild(el("span", "id n", String(i + 1)));
+    tab.appendChild(x);
+    const key = KEYS["goto_tab " + (i + 1)];
+    tab.title = (t.host ? t.host + " · " : "") + t.title + (key ? `  (${key})` : "");
+    tab.addEventListener("mousedown", () => act("goto_tab", String(i + 1)));
+    tabs.appendChild(tab);
+  });
+  const sync = $("sync");
+  sync.textContent = "";
+  sync.append(el("span", "st " + (state.shared ? "ok" : "off")), state.shared ? "Shared" : "This machine only");
+}
+
+// the state of the self-update (update.rs): none | available | installing | ready | failed
+let upd = { state: "none", version: "" };
+function renderUpdate(u) {
+  upd = u;
+  const e = $("upd"), v = "v" + u.version;
+  const [text, title] = {
+    available: ["Update " + v, `${v} is available. Click to download and install it (no restart)`],
+    installing: ["Updating to " + v, "Downloading and checking the signature"],
+    ready: ["Restart to apply " + v, `${v} is installed. It runs from the next start, or use "Restart to apply the update" in the palette (sessions keep running)`],
+    failed: ["Update failed " + v, "Click to try again (the reason is on stderr)"],
+  }[u.state] || ["", ""];
+  e.textContent = text;
+  e.title = title;
+  e.className = u.state + (u.state === "available" || u.state === "failed" ? " act" : "");
+  e.style.display = text ? "flex" : "none";
+}
+$("upd").addEventListener("mousedown", () => {
+  if (upd.state === "available" || upd.state === "failed") act("update_install");
+});
+listen("update", (e) => renderUpdate(e.payload));
+invoke("get_update").then(renderUpdate);
+
+$("new").addEventListener("mousedown", () => act("new_tab"));
+$("open").addEventListener("mousedown", () => act("palette"));
+
+// The tab bar must never keep the keyboard focus: hand it back (to the
+// current pane, or to the palette when it is open).
+const refocus = () => setTimeout(() => invoke("refocus"), 0);
+window.addEventListener("mouseup", refocus);
+window.addEventListener("focus", refocus);
+
+listen("tabs", (e) => render(e.payload));
+invoke("get_tabs").then(render);
+</script>
+</body>
+</html>

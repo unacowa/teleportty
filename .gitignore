@@ -1,0 +1,5 @@
+target/
+dist/
+# working material (mockups, experiments); not part of the published tree
+docs/design/
+docs/spikes/
