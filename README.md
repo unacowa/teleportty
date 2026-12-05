@@ -93,6 +93,7 @@ teleportty --new           start a new workspace
 teleportty --share         share the workspace used last; prints its UUID
 teleportty --open UUID     open a shared workspace by UUID
 teleportty --list          list the workspaces on this machine and their windows
+teleportty --list-themes   list the colour themes `[theme] name` can take
 teleportty --version       print the version
 ```
 
@@ -174,7 +175,7 @@ current tab and focused pane, its size, and when it was last used here.
 ## Configuration
 
 `~/.config/teleportty/config.toml` (or the file named by `TELEPORTTY_CONFIG`):
-keys, three theme colours, how much the inactive panes are dimmed, the terminal font (`[font]`), the interface font
+keys, a colour theme by name, three theme colours, how much the inactive panes are dimmed, the terminal font (`[font]`), the interface font
 (`[ui.font]`: family and base size of the tab bar, palette and lists, apart
 from the terminal's), the command of a new session, and the update check. See [docs/config.example.toml](docs/config.example.toml).
 The file is read at start and is never shared.
@@ -186,6 +187,37 @@ and lose some colour (`[theme] inactive_opacity`, 0.5 to 1.0, default 0.7;
 its tab is never dimmed. The active pane is the one the tab has its focus on:
 it stays as it is while the palette is open or another application has the
 keyboard. Site panes are external pages and are never dimmed.
+
+### Colour themes
+
+`[theme] name = "Dracula"` reads a theme file in
+[Ghostty's format](https://ghostty.org/docs/config/reference#theme): the 16
+ANSI colours, background, foreground, cursor and selection. The tab bar, the
+palette and the labels follow the theme's background and foreground. The name
+is the file's name (case sensitive) and is looked up in this order; the first
+file found is used:
+
+1. `~/.config/teleportty/themes/` (`$XDG_CONFIG_HOME/teleportty/themes/`)
+2. `~/.config/ghostty/themes/`
+3. `ghostty/themes/` under each directory of `$XDG_DATA_DIRS`
+   (`/usr/local/share:/usr/share` when it is not set)
+
+No themes come with teleportty. If Ghostty is installed, its themes are found
+with no further setup (`/usr/share/ghostty/themes/`); otherwise put theme
+files in the first directory. An absolute path instead of a name reads that
+file. `teleportty --list-themes` prints the names that can be used. These
+directories are the same whatever `TELEPORTTY_CONFIG` names.
+
+Only the colour lines of a theme file are read: `palette = N=#rrggbb` (N from
+0 to 15), `background`, `foreground`, `cursor-color`, `cursor-text`,
+`selection-background` and `selection-foreground`. Every other line is
+ignored, so a theme file changes colours and nothing else. `background`,
+`foreground` and `accent` in `config.toml` win over the theme. Without
+`accent`, the accent is the theme's bright blue (colour 12), else its blue
+(colour 4): the first of the two whose contrast against the background is at
+least 3:1; if neither, the built-in accent.
+A theme that is not found is reported on stderr and the built-in colours are
+used. A change takes effect at the next start.
 
 The state is in `~/.local/state/teleportty/v2`: `workspaces/UUID.json` holds
 what is shared about a workspace (its windows), `local/UUID.json` what belongs

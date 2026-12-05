@@ -8,10 +8,12 @@ const term = new Terminal({
   fontFamily: (CONF.font || {}).family || "monospace",
   fontSize: (CONF.font || {}).size || 13,
   cursorBlink: true,
-  theme: (({ background, foreground, selection }) =>
-    ({ background, foreground, cursor: foreground, cursorAccent: background, selectionBackground: selection }))(
-    CONF.theme ||
-      { background: "#0f1011", foreground: "#ededef", selection: "#3c4564" }),
+  // xterm.js ITheme: background, foreground, cursor, selection, and the 16
+  // ANSI colours when a theme file gives them
+  theme: CONF.theme || {
+    background: "#0f1011", foreground: "#ededef", cursor: "#ededef", cursorAccent: "#0f1011",
+    selectionBackground: "#3c4564",
+  },
 });
 const fit = new FitAddon.FitAddon();
 term.loadAddon(fit);

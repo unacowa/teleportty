@@ -21,7 +21,16 @@
 # "ctrl+tab"     = "none"
 
 [theme]
+# A colour theme by name: a file in Ghostty's theme format, giving the terminal's 16 colours,
+# background, foreground, cursor and selection; the tab bar and so on follow its background and foreground.
+# Looked up (the file's name, case sensitive) in ~/.config/teleportty/themes/, then ~/.config/ghostty/themes/,
+# then ghostty/themes/ under $XDG_DATA_DIRS (/usr/share/ghostty/themes/: the themes of an installed Ghostty).
+# An absolute path reads that file. `teleportty --list-themes` prints the names found.
+# Only the colour lines of the file are read; anything else in it has no effect.
+# name = "Dracula"
 # The other colours (tab bar and so on) are derived from these three. Write #rrggbb.
+# Each one given here wins over the theme. Without a theme these are the defaults; with one, the accent
+# is the theme's bright blue (else its blue) when it stands out against the background.
 # background = "#0f1011"
 # foreground = "#ededef"
 # accent     = "#8fa6ff"

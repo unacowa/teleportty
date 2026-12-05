@@ -10,6 +10,7 @@
 //! "ctrl+tab"     = "none"     # take a default away
 //!
 //! [theme]                     # everything else is derived from these three
+//! name = "Dracula"            # a theme file in Ghostty's format (see theme.rs); the three below win over it
 //! background = "#0f1011"
 //! foreground = "#ededef"
 //! accent     = "#8fa6ff"
@@ -34,6 +35,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::Deserialize;
+
+use crate::theme::{self, Theme};
 
 /// (key combo, action, argument). The first combo of an action is the one shown in the UI.
 const DEFAULT_KEYS: &[(&str, &str, &str)] = &[
@@ -73,6 +76,11 @@ const ACCENT: Rgb = (0x8f, 0xa6, 0xff);
 /// background by this much, and lose some of their colour.
 const INACTIVE_OPACITY: f64 = 0.7;
 const INACTIVE_SATURATION: f64 = 0.6;
+/// palette colours 0..15 under the names xterm.js gives them
+const ANSI: [&str; 16] = [
+    "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+    "brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite",
+];
 
 /// The interface is laid out on a grid of `--u` (4px at the default size of
 /// 13px); the unit follows the interface font size, in whole pixels.
@@ -265,6 +273,31 @@ pub fn load() -> Config {
         keys.insert(0, (combo, name, arg));
     }
 
+    // built-in colours < the theme file ([theme] name) < background / foreground / accent
+    let named = match file.theme.get("name") {
+        None => Theme::default(),
+        Some(toml::Value::String(name)) => match theme::load(name) {
+            Ok((theme, from, bad)) => {
+                if !bad.is_empty() {
+                    let lines: Vec<String> = bad.iter().map(|n| n.to_string()).collect();
+                    eprintln!(
+                        "teleportty: {}: not a colour on line {} (write #rrggbb; skipped)",
+                        from.display(),
+                        lines.join(", ")
+                    );
+                }
+                theme
+            }
+            Err(why) => {
+                warn(format!("[theme] name = \"{name}\": {why}; using the default colours"));
+                Theme::default()
+            }
+        },
+        Some(value) => {
+            warn(format!("[theme] name = {value} is not usable (write \"Theme Name\"; using the default colours)"));
+            Theme::default()
+        }
+    };
     let color = |name: &str, default: Rgb| match file.theme.get(name) {
         None => default,
         Some(value) => value.as_str().and_then(parse_color).unwrap_or_else(|| {
@@ -272,8 +305,9 @@ pub fn load() -> Config {
             default
         }),
     };
-    let (bg, fg, accent) =
-        (color("background", BACKGROUND), color("foreground", FOREGROUND), color("accent", ACCENT));
+    let bg = color("background", named.background.unwrap_or(BACKGROUND));
+    let fg = color("foreground", named.foreground.unwrap_or(FOREGROUND));
+    let accent = color("accent", named.accent(bg).unwrap_or(ACCENT));
     let inactive_opacity = match file.theme.get("inactive_opacity") {
         None => INACTIVE_OPACITY,
         Some(v) => match v.as_float().or(v.as_integer().map(|i| i as f64)) {
@@ -287,7 +321,7 @@ pub fn load() -> Config {
         },
     };
     for name in file.theme.keys() {
-        if !matches!(name.as_str(), "background" | "foreground" | "accent" | "inactive_opacity") {
+        if !matches!(name.as_str(), "name" | "background" | "foreground" | "accent" | "inactive_opacity") {
             warn(format!("[theme] {name} is not a known entry (ignored)"));
         }
     }
@@ -396,12 +430,27 @@ pub fn load() -> Config {
         let action = if arg.is_empty() { name.clone() } else { format!("{name} {arg}") };
         shown.entry(action).or_insert_with(|| show(combo));
     }
+    // the terminal's colours (xterm.js ITheme). What a theme does not give
+    // stays as it is without one: the cursor in the text colour, the selection
+    // mixed from the accent, xterm.js's own 16 colours.
+    let mut term = serde_json::Map::new();
+    let mut set = |key: &str, c: Rgb| term.insert(key.to_string(), hex(c).into());
+    set("background", bg);
+    set("foreground", fg);
+    set("cursor", named.cursor.unwrap_or(fg));
+    set("cursorAccent", named.cursor_text.unwrap_or(bg));
+    set("selectionBackground", named.selection_background.unwrap_or(mix(bg, accent, 0.35)));
+    if let Some(c) = named.selection_foreground {
+        set("selectionForeground", c);
+    }
+    for (name, c) in ANSI.iter().zip(named.palette) {
+        if let Some(c) = c {
+            set(name, c);
+        }
+    }
     let data = serde_json::json!({
         "css": css.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<HashMap<_, _>>(),
-        "theme": {
-            "background": hex(bg), "foreground": hex(fg), "accent": hex(accent),
-            "selection": hex(mix(bg, accent, 0.35)),
-        },
+        "theme": term,
         "font": { "family": family, "size": size },
         "keys": shown,
     });

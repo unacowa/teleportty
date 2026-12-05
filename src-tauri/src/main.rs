@@ -32,6 +32,7 @@
 
 mod config;
 mod share;
+mod theme;
 mod update;
 
 use std::cmp::Ordering;
@@ -2753,7 +2754,7 @@ async fn dash_open(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: teleportty [--new | --share | --open UUID] [--window NAME]\n       teleportty --list | --version"
+        "usage: teleportty [--new | --share | --open UUID] [--window NAME]\n       teleportty --list | --list-themes | --version"
     );
     std::process::exit(2);
 }
@@ -2942,6 +2943,13 @@ fn main() {
     // before anything is read or written
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("teleportty {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--list-themes") {
+        // the names [theme] name can take
+        for name in theme::names(&theme::dirs()) {
+            println!("{name}");
+        }
         return;
     }
     // this executable as it is now (an update moves the file away later)
