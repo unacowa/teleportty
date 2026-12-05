@@ -29,6 +29,7 @@
           padding: 0 16px; color: var(--text2); font-size: 12px; white-space: nowrap; overflow: hidden; }
   #foot kbd { background: var(--bg3); }
   #foot .grow { flex: 1; }
+  #hints { display: flex; gap: 16px; }
   #msg { color: var(--danger); overflow: hidden; text-overflow: ellipsis; }
 </style>
 </head>
@@ -38,8 +39,7 @@
   <input id="q" placeholder="Session, host, URL, action" autocomplete="off" spellcheck="false">
   <div id="list"></div>
   <div id="foot">
-    <span><kbd>↑</kbd> <kbd>↓</kbd>&ensp;Select</span><span><kbd>↵</kbd>&ensp;Open</span><span><kbd>Shift ↵</kbd>&ensp;Open in a split to the right</span>
-    <span><kbd>Ctrl ⌫</kbd>&ensp;End session</span><span id="msg"></span><span class="grow"></span><span><kbd>Esc</kbd>&ensp;Close</span>
+    <span id="hints"></span><span id="msg"></span><span class="grow"></span><span><kbd>Esc</kbd>&ensp;Close</span>
   </div>
 </div>
 <script>
@@ -55,12 +55,19 @@ const el = (tag, cls, text) => {
 };
 
 let info = { local: "", hosts: [], open: [] };
+let wins = { rows: [], next_name: "" };   // the windows of the workspace (win_list)
 let sessions = [];      // {host, name, created, access, clients}
 let failed = [];        // hosts that did not answer
 let items = [];         // the rows shown, in order
 let sel = 0;
 let loadId = 0;
+// What the palette is doing: "" the launcher itself, or one step of a window
+// action: "open_window" / "move_tab" (pick a window), "new_window" /
+// "rename_window" (type a name), "delete_window" (confirm).
+let mode = "";
 
+// (events reach every webview: take only the ones for this palette)
+const myLabel = window.__TAURI__.webview.getCurrentWebview().label;
 // the keys as set by the user (config.toml), for display
 const KEYS = (window.__TELEPORTTY || {}).keys || {};
 // The app's actions that make sense from here (label, action, arg).
@@ -71,9 +78,26 @@ const ACTIONS = [
   ["Next tab", "next_tab", ""],
   ["Previous tab", "previous_tab", ""],
   ["List all sessions", "dashboard", ""],
+  ["Open window…", "open_window", ""],
+  ["New window…", "new_window", ""],
+  ["Rename this window…", "rename_window", ""],
+  ["Move tab to window…", "move_tab", ""],
+  ["Move tab to new window", "move_tab", "new"],
   ["Close tab (ends its sessions)", "close_tab", ""],
-  ["Quit teleportty (sessions keep running)", "quit", ""],
+  ["Close this window (sessions keep running)", "close_window", ""],
+  ["Delete this window… (ends its sessions)", "delete_window", ""],
+  ["Quit teleportty (closes every window; sessions keep running)", "quit", ""],
 ];
+// actions that go on here, as a mode of the palette
+const MODES = ["open_window", "new_window", "rename_window", "delete_window", "move_tab"];
+const PLACEHOLDER = {
+  "": "Session, host, URL, window, action",
+  open_window: "Open window",
+  move_tab: "Move this tab to window",
+  new_window: "Name of the new window",
+  rename_window: "New name of this window",
+  delete_window: "Delete this window?",
+};
 
 // the self-update (update.rs): its rows are there only when there is something to do
 let upd = { state: "none", version: "" };
@@ -96,21 +120,84 @@ function when(t) {
 
 const hostOk = (h) => /^[A-Za-z0-9_.@:\[\]%-]+$/.test(h) && !h.startsWith("-");
 const nameOk = (n) => /^[A-Za-z0-9_.-]+$/.test(n) && !n.startsWith("-");
-const isOpen = (h, n) => info.open.some(([oh, on]) => oh === h && on === n);
+// the [host, session, window name] entry of a session that is in some window of the workspace
+const openIn = (h, n) => info.open.find(([oh, on]) => oh === h && on === n);
+
+const here = () => wins.rows.find((w) => w.here) || { name: "", tabs: 0, sessions: 0 };
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+// a window of the workspace as a row
+const winRow = (w) => ({
+  kind: "window", id: w.id, st: w.open ? "ok" : "off", label: w.name, sub2: [plural(w.tabs, "tab"), w.hosts.join(", "),
+    w.here ? "this window" : w.open ? "open here" : ""].filter(Boolean).join(" · "),
+  meta: w.last_used ? "used " + when(w.last_used) : "",
+});
+
+function setMode(m) {
+  mode = MODES.includes(m) ? m : "";
+  sel = 0;
+  msg.textContent = "";
+  q.placeholder = PLACEHOLDER[mode];
+  q.readOnly = mode === "delete_window";
+  q.value = mode === "rename_window" ? here().name : "";
+  if (mode === "rename_window") q.select();
+  $("hints").textContent = "";
+  const hint = (key, text) => {
+    const s = el("span");
+    s.append(el("kbd", "", key), "\u2002" + text);
+    $("hints").appendChild(s);
+  };
+  hint("↑ ↓", "Select");
+  if (mode === "") {
+    hint("↵", "Open");
+    hint("Shift ↵", "Open in a split to the right");
+    hint("Ctrl ⌫", "End session");
+  } else {
+    hint("↵", { open_window: "Open", move_tab: "Move", new_window: "Create", rename_window: "Rename", delete_window: "Choose" }[mode]);
+  }
+  build();
+}
+
+// the rows of a step of a window action
+function buildMode(text, has) {
+  const out = [];
+  if (mode === "open_window") {
+    out.push({ group: "Windows" }, ...wins.rows.filter((w) => has(w.name)).map(winRow));
+    if (has("New window…")) out.splice(1, 0, { kind: "mode", name: "new_window", ic: "+", label: "New window…" });
+  } else if (mode === "move_tab") {
+    out.push({ group: "Move this tab to" },
+      ...wins.rows.filter((w) => !w.here && has(w.name)).map((w) => ({ ...winRow(w), kind: "move" })));
+    if (has("New window")) out.splice(1, 0, { kind: "move", id: "", ic: "+", label: "New window" });
+  } else if (mode === "new_window") {
+    out.push({ group: "New window" }, { kind: "create", ic: "+", label: `Create window "${text || wins.next_name}"`, sub2: "with one terminal on this machine" });
+  } else if (mode === "rename_window") {
+    out.push({ group: `Rename "${here().name}"` }, { kind: "rename", ic: "›", label: text ? `Rename to "${text}"` : "Type the new name" });
+  } else if (mode === "delete_window") {
+    const w = here();
+    out.push({ group: `Delete "${w.name}"? It is removed from the workspace on every machine.` },
+      { kind: "cancel", ic: "›", label: "Cancel" },
+      { kind: "delete", ic: "×", danger: true, label: `Delete "${w.name}" and end its ${plural(w.sessions, "session")}` });
+  }
+  return out;
+}
 
 function build() {
   const text = q.value.trim();
   const toks = text.split(/\s+/).filter(Boolean);
   const has = (s) => toks.every((t) => s.toLowerCase().includes(t.toLowerCase()));
+  if (mode) {
+    items = buildMode(text, has);
+    sel = Math.min(sel, Math.max(items.filter((i) => !i.group).length - 1, 0));
+    return render();
+  }
   const out = [];
   const group = (title, rows) => { if (rows.length) out.push({ group: title }, ...rows); };
 
   // sessions: the ones in use first, then the most recently used
   const found = sessions.filter((s) => has(s.host + " " + s.name)).sort((a, b) =>
-    (isOpen(b.host, b.name) - isOpen(a.host, a.name)) || ((b.access || b.created) - (a.access || a.created)));
+    (!!openIn(b.host, b.name) - !!openIn(a.host, a.name)) || ((b.access || b.created) - (a.access || a.created)));
   group("Sessions", found.map((s) => ({
-    kind: "session", host: s.host, name: s.name, st: isOpen(s.host, s.name) ? "ok" : "off",
-    label: s.name, sub: s.host, sub2: isOpen(s.host, s.name) ? "open" : "",
+    kind: "session", host: s.host, name: s.name, st: openIn(s.host, s.name) ? "ok" : "off",
+    label: s.name, sub: s.host, sub2: openIn(s.host, s.name) ? "in " + openIn(s.host, s.name)[2] : "",
     meta: s.access ? "used " + when(s.access) : "created " + when(s.created),
   })));
 
@@ -136,8 +223,11 @@ function build() {
   }
   group("Open new", fresh);
 
+  // the other windows of the workspace
+  group("Windows", wins.rows.filter((w) => !w.here && has(w.name + " window")).map(winRow));
+
   group("Actions", updateActions().concat(ACTIONS).filter(([label]) => has(label)).map(([label, name, arg]) =>
-    ({ kind: "action", name, arg, ic: "›", label, key: KEYS[arg ? name + " " + arg : name], danger: name === "close_tab" })));
+    ({ kind: "action", name, arg, ic: "›", label, key: KEYS[arg ? name + " " + arg : name], danger: name === "close_tab" || name === "delete_window" })));
 
   // last: with the same words an action above is the likelier meaning
   group("New host", guess);
@@ -179,6 +269,15 @@ const fail = (e) => { msg.textContent = String(e); };
 function run(it, place) {
   if (!it) return;
   msg.textContent = it.host && it.host !== info.local ? "Connecting…" : "";
+  // steps of the window actions
+  if (it.kind === "mode") return setMode(it.name);
+  if (it.kind === "action" && MODES.includes(it.name) && it.arg !== "new") return setMode(it.name);
+  if (it.kind === "window") return invoke("win_open", { id: it.id }).catch(fail);
+  if (it.kind === "move") return invoke("tab_move", { target: it.id }).catch(fail);
+  if (it.kind === "create") return invoke("win_new", { name: q.value }).catch(fail);
+  if (it.kind === "rename") return invoke("win_rename", { name: q.value }).catch(fail);
+  if (it.kind === "delete") return invoke("win_delete").catch(fail);
+  if (it.kind === "cancel") return invoke("palette_close");
   if (it.kind === "action") return invoke("action", { name: it.name, arg: it.arg }).catch(fail);
   const args = it.kind === "url"
     ? { kind: "url", host: "", session: "", url: it.url, place }
@@ -193,7 +292,7 @@ function kill(it) {
 
 async function load() {
   const id = ++loadId;
-  info = await invoke("dash_info");
+  [info, wins] = await Promise.all([invoke("dash_info"), invoke("win_list")]);
   if (id !== loadId) return;
   failed = [];
   sessions = sessions.filter((s) => info.hosts.includes(s.host));  // keep the last known list while refreshing
@@ -229,7 +328,15 @@ listen("update", (e) => { upd = e.payload; build(); });
 invoke("get_update").then((u) => { upd = u; build(); });
 
 // shown again: start clean, with fresh data
-listen("palette_open", () => { q.value = ""; sel = 0; msg.textContent = ""; q.focus(); load(); });
+listen("palette_open", (e) => {
+  if (e.payload.to !== myLabel) return;
+  setMode(e.payload.mode);
+  q.focus();
+  load();
+});
+// the workspace changed (here or on another machine)
+listen("windows", () => invoke("win_list").then((w) => { wins = w; build(); }));
+setMode("");
 load();
 </script>
 </body>

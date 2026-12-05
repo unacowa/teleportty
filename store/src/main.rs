@@ -1,13 +1,20 @@
-//! teleportty trial 2: workspace store on Nostr, addressed by a UUID only.
+//! teleportty-store: look at (or write) what a shared workspace keeps on
+//! the Nostr relays, addressed by its UUID only. A helper for debugging;
+//! teleportty itself does not need it.
 //!
-//! The UUID is the capability: a Nostr key pair is derived from it, the
-//! workspace JSON is NIP-44 encrypted to that key and published as a NIP-78
-//! addressable event (kind 30078, d = "teleportty/workspace"). Any machine that
-//! knows the UUID derives the same key, fetches the event and decrypts it.
+//! The UUID is the capability: a Nostr key pair is derived from it, and
+//! what is shared is NIP-44 encrypted to that key and kept as NIP-78
+//! addressable events (kind 30078):
 //!
-//!   teleportty-store new                 print a fresh workspace UUID
-//!   teleportty-store put UUID FILE.json  encrypt + publish; per-relay result
-//!   teleportty-store get UUID            fetch from each relay; newest wins
+//!   d = "teleportty/v2/index"         workspace name, hosts, the windows in order
+//!   d = "teleportty/v2/window/<id>"   one window: name, tabs, splits (or
+//!                                     `{"deleted": true}` once it is deleted)
+//!
+//!   teleportty-store new                   print a fresh workspace UUID
+//!   teleportty-store get UUID              fetch every event of the workspace;
+//!                                          print the newest of each d-tag, decrypted
+//!   teleportty-store put UUID D FILE.json  encrypt + publish FILE as the event
+//!                                          with d-tag D; per-relay result
 //!
 //! Relays: TELEPORTTY_RELAYS (comma separated) or the built-in list.
 
@@ -19,7 +26,8 @@ use nostr_sdk::prelude::*;
 use sha2::Sha256;
 use uuid::Uuid;
 
-const D_TAG: &str = "teleportty/workspace";
+/// the d-tags teleportty uses start with this
+const D_PREFIX: &str = "teleportty/v2/";
 const DEFAULT_RELAYS: &[&str] = &[
     "wss://relay.damus.io",
     "wss://nos.lol",
@@ -55,12 +63,15 @@ fn keys_from_uuid(uuid: &Uuid) -> Res<Keys> {
     Err("key derivation failed".into())
 }
 
-async fn put(uuid: &Uuid, json: &str) -> Res<()> {
+async fn put(uuid: &Uuid, d: &str, json: &str) -> Res<()> {
+    if !d.starts_with(D_PREFIX) {
+        return Err(format!("the d-tag must start with {D_PREFIX}").into());
+    }
     serde_json::from_str::<serde_json::Value>(json)?; // must be JSON
     let keys = keys_from_uuid(uuid)?;
     let content = nip44::encrypt(keys.secret_key(), &keys.public_key(), json, nip44::Version::V2)?;
     let event = EventBuilder::new(Kind::ApplicationSpecificData, content)
-        .tag(Tag::identifier(D_TAG))
+        .tag(Tag::identifier(d))
         .finalize(&keys)?;
     println!("event {} created_at {} ({} bytes encrypted)",
              event.id, event.created_at, event.content.len());
@@ -89,43 +100,34 @@ async fn put(uuid: &Uuid, json: &str) -> Res<()> {
 
 async fn get(uuid: &Uuid) -> Res<()> {
     let keys = keys_from_uuid(uuid)?;
-    let filter = Filter::new()
-        .author(keys.public_key())
-        .kind(Kind::ApplicationSpecificData)
-        .identifier(D_TAG);
-    let mut newest: Option<Event> = None;
-    let mut found = 0;
-    let all = relays();
-    for r in &all {
-        let client = Client::default();
+    // everything this key has published: the index and every window
+    let filter = Filter::new().author(keys.public_key()).kind(Kind::ApplicationSpecificData);
+    let client = Client::default();
+    for r in relays() {
         client.add_relay(r.as_str()).await?;
-        client.connect().await;
-        let res = client.fetch_events(filter.clone()).timeout(Duration::from_secs(8)).await;
-        match res {
-            Ok(events) => match events.into_iter().max_by_key(|e| e.created_at) {
-                Some(e) => {
-                    found += 1;
-                    println!("  found   {r}  created_at {}", e.created_at);
-                    if newest.as_ref().map_or(true, |n| e.created_at > n.created_at) {
-                        newest = Some(e);
-                    }
-                }
-                None => println!("  absent  {r}"),
-            },
-            Err(e) => println!("  ERROR   {r}  {e}"),
-        }
-        client.shutdown().await;
     }
-    println!("found on {found}/{} relays", all.len());
-    match newest {
-        Some(e) => {
-            e.verify()?;
-            let json = nip44::decrypt(keys.secret_key(), &keys.public_key(), &e.content)?;
-            println!("--- newest (created_at {}) ---\n{json}", e.created_at);
-            Ok(())
+    client.connect().await;
+    let events = client.fetch_events(filter).timeout(Duration::from_secs(8)).await?;
+    client.shutdown().await;
+    // the relays may hold different versions: the newest of each d-tag
+    let mut newest: std::collections::BTreeMap<String, Event> = std::collections::BTreeMap::new();
+    for e in events {
+        let Some(d) = e.tags.identifier().map(|d| d.to_string()) else { continue };
+        if !d.starts_with(D_PREFIX) || e.verify().is_err() {
+            continue;
         }
-        None => Err("workspace not found on any relay".into()),
+        if newest.get(&d).is_none_or(|n| e.created_at > n.created_at) {
+            newest.insert(d, e);
+        }
     }
+    if newest.is_empty() {
+        return Err("workspace not found on any relay".into());
+    }
+    for (d, e) in &newest {
+        let json = nip44::decrypt(keys.secret_key(), &keys.public_key(), &e.content)?;
+        println!("--- {d} (created_at {}) ---\n{json}", e.created_at);
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -133,10 +135,10 @@ async fn main() -> Res<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["new"] => println!("{}", Uuid::new_v4()),
-        ["put", uuid, file] => put(&Uuid::parse_str(uuid)?, &std::fs::read_to_string(file)?).await?,
+        ["put", uuid, d, file] => put(&Uuid::parse_str(uuid)?, d, &std::fs::read_to_string(file)?).await?,
         ["get", uuid] => get(&Uuid::parse_str(uuid)?).await?,
         _ => {
-            eprintln!("usage: teleportty-store new | put UUID FILE.json | get UUID");
+            eprintln!("usage: teleportty-store new | get UUID | put UUID D-TAG FILE.json");
             std::process::exit(2);
         }
     }

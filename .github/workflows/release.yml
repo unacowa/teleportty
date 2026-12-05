@@ -19,7 +19,7 @@ jobs:
     # distribution with glibc >= 2.35
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: The tag must be the version in the sources
         run: |
@@ -55,7 +55,10 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           # reads the key from TAURI_SIGNING_PRIVATE_KEY; writes dist/teleportty-x86_64-linux.sig
-          cargo tauri signer sign --password "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" dist/teleportty-x86_64-linux >/dev/null
+          # --app-version puts the version into the signed comment (needed before the
+          # app can turn on requireSignedVersion); fall back if this cli lacks the flag
+          cargo tauri signer sign --password "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" --app-version "$VERSION" dist/teleportty-x86_64-linux >/dev/null \
+            || cargo tauri signer sign --password "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" dist/teleportty-x86_64-linux >/dev/null
           test -s dist/teleportty-x86_64-linux.sig
 
       - name: latest.json

@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"","local":true,"webviews":["frame","palette","term-*","dash-*"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"","local":true,"webviews":["frame-*","palette-*","chooser-*","term-*","dash-*"],"permissions":["core:default"]}}

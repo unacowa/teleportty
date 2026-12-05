@@ -1,0 +1,159 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="tokens.css">
+<style>
+  /* The window list: what teleportty starts with. It fills an OS window that
+     then turns into the window that is chosen. Same shape as the palette. */
+  html, body { background: var(--bg0); }
+  #pal { position: absolute; left: 50%; top: 104px; transform: translateX(-50%); width: min(672px, calc(100vw - 32px));
+         max-height: calc(100vh - 136px); display: flex; flex-direction: column; background: var(--bg2);
+         border-radius: 12px; box-shadow: 0 0 0 1px var(--line), 0 24px 64px rgba(0,0,0,.6), 0 2px 8px rgba(0,0,0,.4); }
+  #head { position: absolute; left: 50%; top: 56px; transform: translateX(-50%); width: min(672px, calc(100vw - 32px));
+          padding: 0 16px; display: flex; gap: 12px; align-items: baseline; color: var(--text2); white-space: nowrap; }
+  #head .name { color: var(--text1); font-size: 16px; line-height: 24px; font-weight: 500; }
+  #head .grow { flex: 1; }
+  #head .state { display: flex; align-items: center; gap: 8px; }
+  #q { height: 48px; flex: none; width: 100%; padding: 0 16px; font: 16px/24px var(--ui); color: var(--text1);
+       background: transparent; border: 0; outline: 0; box-shadow: inset 0 -1px 0 var(--line); caret-color: var(--accent); }
+  #q::placeholder { color: var(--text3); }
+  #note { flex: none; padding: 8px 16px 0; color: var(--warn); display: none; }
+  #list { overflow-y: auto; padding: 4px 0; min-height: 0; }
+  .row { height: 36px; display: flex; align-items: center; gap: 12px; padding: 0 12px; margin: 0 4px;
+         border-radius: var(--r); color: var(--text1); cursor: default; }
+  .row .t { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .sub { color: var(--text2); margin-left: 8px; }
+  .row .m { color: var(--text3); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .row .ic { width: 8px; text-align: center; color: var(--text2); flex: none; }
+  .row.on { background: var(--bg3); }
+  .row kbd { background: var(--bg1); }
+  #foot { height: 36px; flex: none; box-shadow: inset 0 1px 0 var(--line); display: flex; align-items: center; gap: 16px;
+          padding: 0 16px; color: var(--text2); font-size: 12px; white-space: nowrap; overflow: hidden; }
+  #foot kbd { background: var(--bg3); }
+  #foot .grow { flex: 1; }
+  #msg { color: var(--danger); overflow: hidden; text-overflow: ellipsis; }
+</style>
+</head>
+<body>
+<div id="head"><span class="name" id="ws"></span><span class="id" id="uuid"></span><span class="grow"></span><span class="state" id="state"></span></div>
+<div id="pal">
+  <input id="q" autocomplete="off" spellcheck="false">
+  <div id="note"></div>
+  <div id="list"></div>
+  <div id="foot">
+    <span><kbd>↑ ↓</kbd>&ensp;Select</span><span><kbd>↵</kbd>&ensp;<span id="enter">Open</span></span>
+    <span id="msg"></span><span class="grow"></span><span id="esc"><kbd>Esc</kbd>&ensp;Back</span>
+  </div>
+</div>
+<script>
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+const $ = (id) => document.getElementById(id);
+const q = $("q"), list = $("list"), msg = $("msg");
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+};
+
+let wins = { workspace: "", uuid: "", shared: false, note: "", next_name: "", rows: [] };
+let items = [];       // the rows shown, in order
+let sel = 0;
+let naming = false;   // typing the name of a new window
+let busy = false;     // a choice was made: the list is about to turn into that window
+
+function when(t) {
+  if (!t) return "";
+  const d = new Date(t * 1000), now = new Date(), p = (n) => String(n).padStart(2, "0");
+  const days = Math.floor((now - d) / 86400000);
+  if (d.toDateString() === now.toDateString()) return `${p(d.getHours())}:${p(d.getMinutes())}`;
+  if (days < 7) return `${Math.max(days, 1)}d ago`;
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+function build() {
+  const text = q.value.trim();
+  const toks = text.split(/\s+/).filter(Boolean);
+  const has = (s) => toks.every((t) => s.toLowerCase().includes(t.toLowerCase()));
+  if (naming) {
+    items = [{ kind: "create", ic: "+", label: `Create window "${text || wins.next_name}"`, sub2: "with one terminal on this machine" }];
+  } else {
+    // "New window" always first; then the windows in the order of the workspace
+    items = [{ kind: "new", ic: "+", label: "New window" }].concat(wins.rows.filter((w) => has(w.name)).map((w) => ({
+      kind: "window", id: w.id, st: w.open ? "ok" : "off", label: w.name,
+      sub2: [plural(w.tabs, "tab"), w.hosts.join(", "), w.open ? "open here" : ""].filter(Boolean).join(" · "),
+      meta: w.last_used ? "used " + when(w.last_used) : "not used here yet",
+    })));
+  }
+  sel = Math.min(sel, items.length - 1);
+  q.placeholder = naming ? `Name of the new window (empty: ${wins.next_name})` : "Window";
+  $("enter").textContent = naming ? "Create" : "Open";
+  $("esc").style.display = naming ? "" : "none";
+  $("ws").textContent = wins.workspace;
+  $("uuid").textContent = wins.uuid;
+  $("state").textContent = "";
+  $("state").append(el("span", "st " + (wins.shared ? "ok" : "off")), wins.shared ? "Shared" : "This machine only");
+  $("note").textContent = wins.note;
+  $("note").style.display = wins.note ? "block" : "none";
+  render();
+}
+
+function render() {
+  list.textContent = "";
+  items.forEach((it, idx) => {
+    const row = el("div", "row" + (idx === sel ? " on" : ""));
+    row.appendChild(it.st ? el("span", "st " + it.st) : el("span", "ic", it.ic || ""));
+    const t = el("span", "t", it.label);
+    if (it.sub2) t.appendChild(el("span", "sub", it.sub2));
+    row.appendChild(t);
+    if (it.meta) row.appendChild(el("span", "m", it.meta));
+    if (idx === sel) row.appendChild(el("kbd", "", "↵"));
+    row.addEventListener("mousemove", () => { if (sel !== idx) { sel = idx; render(); } });
+    row.addEventListener("click", () => run(it));
+    list.appendChild(row);
+    if (idx === sel) row.scrollIntoView({ block: "nearest" });
+  });
+}
+
+const fail = (e) => { busy = false; msg.textContent = String(e); };
+
+function run(it) {
+  if (!it || busy) return;
+  msg.textContent = "";
+  if (it.kind === "new") { naming = true; q.value = ""; sel = 0; return build(); }
+  busy = true;
+  if (it.kind === "create") invoke("win_new", { name: q.value }).catch(fail);
+  else invoke("win_open", { id: it.id }).catch(fail);
+}
+
+const load = () => invoke("win_list").then((w) => { wins = w; build(); });
+
+q.addEventListener("input", () => {
+  msg.textContent = "";
+  sel = 0;
+  build();
+  // typed text that finds a window: Enter opens that one, not "New window"
+  if (!naming && q.value.trim() && items.length > 1) { sel = 1; render(); }
+});
+window.addEventListener("keydown", (e) => {
+  if (e.isComposing) return;
+  const rows = items.length;
+  if (e.key === "Escape") { e.preventDefault(); if (naming) { naming = false; q.value = ""; sel = 0; build(); } }
+  else if (e.key === "ArrowDown") { e.preventDefault(); sel = rows ? (sel + 1) % rows : 0; render(); }
+  else if (e.key === "ArrowUp") { e.preventDefault(); sel = rows ? (sel + rows - 1) % rows : 0; render(); }
+  else if (e.key === "Enter") { e.preventDefault(); run(items[sel]); }
+}, true);
+window.addEventListener("focus", () => q.focus());
+// keep the keyboard in the field wherever the click went
+window.addEventListener("mouseup", () => q.focus());
+
+// the workspace changed (a shared one: maybe on another machine)
+listen("windows", load);
+q.focus();
+load();
+</script>
+</body>
+</html>

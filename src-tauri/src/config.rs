@@ -6,6 +6,7 @@
 //! ```toml
 //! [keys]                      # laid over the defaults
 //! "ctrl+shift+d" = "new_split right"
+//! "ctrl+shift+n" = "new_window"
 //! "ctrl+tab"     = "none"     # take a default away
 //!
 //! [theme]                     # everything else is derived from these three
@@ -34,6 +35,7 @@ const DEFAULT_KEYS: &[(&str, &str, &str)] = &[
     ("ctrl+shift+KeyT", "new_tab", ""),
     ("ctrl+shift+KeyW", "close_tab", ""),
     ("ctrl+shift+KeyQ", "quit", ""),
+    ("ctrl+alt+KeyW", "close_window", ""),
     ("ctrl+shift+KeyP", "palette", ""),
     ("ctrl+PageDown", "next_tab", ""),
     ("ctrl+Tab", "next_tab", ""),
@@ -154,9 +156,10 @@ fn parse_action(text: &str) -> Option<(String, String)> {
         return None;
     }
     let ok = match name {
-        "new_tab" | "close_tab" | "quit" | "palette" | "dashboard" | "next_tab" | "previous_tab" | "last_tab" => {
-            arg.is_empty()
-        }
+        "new_tab" | "close_tab" | "quit" | "palette" | "dashboard" | "next_tab" | "previous_tab" | "last_tab"
+        | "close_window" | "open_window" | "new_window" | "rename_window" | "delete_window" => arg.is_empty(),
+        // to a window picked in the palette, or straight to a new one
+        "move_tab" => matches!(arg, "" | "new"),
         "new_split" => matches!(arg, "right" | "down"),
         "goto_split" => matches!(arg, "left" | "right" | "up" | "down"),
         "goto_tab" => matches!(arg.parse::<u32>(), Ok(1..)),

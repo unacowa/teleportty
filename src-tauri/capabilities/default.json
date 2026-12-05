@@ -1,5 +1,5 @@
 {
   "identifier": "default",
-  "webviews": ["frame", "palette", "term-*", "dash-*"],
+  "webviews": ["frame-*", "palette-*", "chooser-*", "term-*", "dash-*"],
   "permissions": ["core:default"]
 }

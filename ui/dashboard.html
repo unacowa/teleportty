@@ -89,7 +89,8 @@ function when(t) {
 
 async function load() {
   const info = await invoke("dash_info");
-  const isOpen = (h, s) => info.open.some(([oh, os]) => oh === h && os === s);
+  // the window of the workspace a session is in ("" if none)
+  const openIn = (h, s) => (info.open.find(([oh, os]) => oh === h && os === s) || [])[2] || "";
   list.textContent = "";
   const head = document.createElement("thead");
   const hr = document.createElement("tr");
@@ -114,7 +115,7 @@ async function load() {
       if (!sessions.length) body.appendChild(line(host, "(no sessions)"));
       for (const [name, s] of sessions) {
         const tr = row("s", [["host", host], ["", name], ["time", when(s.created)], ["time", when(s.access)],
-                             ["note", isOpen(host, name) ? "open" : ""]]);
+                             ["note", openIn(host, name) ? "in " + openIn(host, name) : ""]]);
         tr.addEventListener("click", () => open("terminal", host, name));
         const td = document.createElement("td");
         td.className = "kill";

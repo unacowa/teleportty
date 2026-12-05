@@ -96,8 +96,8 @@ fn set(app: &AppHandle, change: impl FnOnce(&mut Inner)) {
         change(&mut inner);
         info(&inner)
     };
-    let _ = app.emit_to("frame", "update", payload.clone());
-    let _ = app.emit_to("palette", "update", payload);
+    // to every tab bar and palette, whatever window they are in
+    let _ = app.emit("update", payload);
 }
 
 /// Endpoint and public key for testing, from the environment. Debug builds
@@ -227,15 +227,17 @@ pub fn install(app: &AppHandle) {
 }
 
 /// After an install: start the new executable and leave. The zmx sessions
-/// keep running; the new process opens the same workspace and attaches again.
+/// keep running; the new process opens the same workspace with the windows
+/// that are open now (`--restore`) and attaches again.
 pub fn restart(app: &AppHandle) {
     let state = app.state::<State>();
     if state.inner.lock().unwrap().phase != Phase::Ready {
         return;
     }
-    // no arguments: "the workspace used last" is the one that is open
-    match std::process::Command::new(&state.exe).stdin(std::process::Stdio::null()).spawn() {
-        Ok(_) => app.exit(0),
+    // "the workspace used last" is the one that is open; `quit` records
+    // which of its windows are open before leaving
+    match std::process::Command::new(&state.exe).arg("--restore").stdin(std::process::Stdio::null()).spawn() {
+        Ok(_) => crate::quit(app),
         Err(e) => eprintln!("teleportty: could not start {}: {e}", state.exe.display()),
     }
 }

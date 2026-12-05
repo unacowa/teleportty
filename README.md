@@ -3,16 +3,16 @@
 A terminal workspace whose terminals are [zmx](https://zmx.sh) sessions, on this
 machine or on others over ssh.
 
-- A **workspace** holds **tabs**; a tab is split into **panes**; every pane is
-  its own webview.
+- A **workspace** holds named **windows**; a window holds **tabs**; a tab is
+  split into **panes**; every pane is its own webview.
 - A terminal pane is xterm.js attached to `zmx attach SESSION`, run locally or
-  through the system `ssh`. Closing the window does not end the sessions;
-  starting teleportty again attaches to them again.
+  through the system `ssh`. Closing a window does not end the sessions;
+  opening it again attaches to them again.
 - A pane can also show a web site.
-- A workspace (its tabs, splits and which session is where) has a UUID. A shared
-  workspace is also kept, encrypted, on Nostr relays and can be opened on
-  another machine by that UUID. Only the layout is shared; the terminals
-  themselves are reached over ssh.
+- A workspace (its windows, their tabs and splits, and which session is where)
+  has a UUID. A shared workspace is also kept, encrypted, on Nostr relays and
+  can be opened on another machine by that UUID. Only the layout is shared;
+  the terminals themselves are reached over ssh.
 
 ## Status
 
@@ -70,25 +70,89 @@ against a signature (see Updating).
 teleportty
 ```
 
-opens a new workspace with one terminal on this machine. The button at the right
-of the tab bar (`Ctrl Shift P`) opens the palette: type to find a session, to
-start a new one (`HOST` or `HOST NAME` for another machine), to open a URL, or
-to run an action.
+shows the **window list** of the workspace: `New window` first, then one row
+per window with its name, number of tabs, the machines its terminals are on,
+when it was last used on this machine, and whether it is open here. Type to
+filter, `↑` `↓` to select, `Enter` to open (or click). `New window` asks for a
+name (empty: `Window N`) and opens the window with one terminal on this
+machine. The list is shown at every start, also when the workspace has one
+window or none.
+
+In a window, the button at the right of the tab bar (`Ctrl Shift P`) opens the
+palette: type to find a session, to start a new one (`HOST` or `HOST NAME` for
+another machine), to open a URL, to go to another window, or to run an action.
+The palette and the session list (`List all sessions`) cover every window of
+the workspace. A session is in the workspace only once: opening one that is
+already in some window goes to that window, tab and pane (the window is opened
+if it is closed here).
 
 ```
-teleportty               open the workspace used last (or a new one)
-teleportty --new         start a new workspace
-teleportty --share       share the workspace used last; prints its UUID
-teleportty --open UUID   open a shared workspace by UUID
-teleportty --list        list the workspaces on this machine
-teleportty --version     print the version
+teleportty                 the window list of the workspace used last
+teleportty --window NAME   open that window directly, skipping the list
+teleportty --new           start a new workspace
+teleportty --share         share the workspace used last; prints its UUID
+teleportty --open UUID     open a shared workspace by UUID
+teleportty --list          list the workspaces on this machine and their windows
+teleportty --version       print the version
 ```
+
+`--window NAME` can follow `--new`, `--share` or `--open UUID`. If several
+windows have that name, the one used last on this machine is opened; if none
+has, the list is shown with a note. The window list covers the windows of one
+workspace (one UUID).
 
 Whoever knows the UUID of a shared workspace can read and change it: treat it
 as a secret. Relays: the built-in list, or `TELEPORTTY_RELAYS` (comma
 separated).
 
-Closing a tab ends its sessions. Quitting teleportty does not.
+## Windows
+
+Every window of the workspace is its own OS window, with its own tab bar and
+palette; the title bar shows `NAME — teleportty`, and the name is also at the
+right of the tab bar (click it for the list of windows). A window is open at
+most once on a machine: choosing one that is open brings it to the front (as
+far as the window system lets a program do that).
+
+Palette actions:
+
+| Action | What it does |
+| --- | --- |
+| `Open window…` | the window list; the choice opens in a new OS window |
+| `New window…` | asks for a name; a new window with one terminal on this machine |
+| `Rename this window…` | the name is shared, like the rest of the window; two windows may have the same name |
+| `Move tab to window…`, `Move tab to new window` | the tab's sessions keep running; the other window is opened if it is closed here |
+| `Close this window` | see below |
+| `Delete this window…` | asks again (`Delete "NAME" and end its N sessions`); the window leaves the workspace on every machine and its sessions are ended |
+| `Quit teleportty` | see below |
+
+What ends what:
+
+- **Closing a window** (the close button of the OS window, `Ctrl Alt W`, the
+  palette) closes it on this machine only. The window stays in the workspace,
+  its sessions keep running, and it can be opened again from the list.
+  Closing the last open window ends teleportty.
+- **Quit** (`Ctrl Shift Q`) closes every window of this teleportty and ends
+  it. Nothing else changes: the windows stay in the workspace, the sessions
+  keep running.
+- **Closing a tab** ends its sessions. A window whose last tab is closed is
+  removed from the workspace, like a deleted one. A workspace may have no
+  windows.
+
+## Sharing
+
+A shared workspace (`--share`, `--open UUID`) is kept on the relays as one
+encrypted event for the index (workspace name, known hosts, the order and
+names of the windows) and one per window (its name, tabs and splits). Each is
+replaced on its own, the newer one winning, so a change to one window on one
+machine and a change to another window on another machine both survive. A
+deleted window is replaced by a deletion mark; a deletion is final.
+
+`--open UUID` fetches the index and every window before the list is shown.
+While teleportty runs, changes made elsewhere are applied as they arrive: to
+the windows that are open here at once, to the others in the list.
+
+Not shared, for this machine only: which windows are open, each window's
+current tab and focused pane, its size, and when it was last used here.
 
 ## Keys
 
@@ -97,7 +161,8 @@ Closing a tab ends its sessions. Quitting teleportty does not.
 | `Ctrl Shift P` | palette |
 | `Ctrl Shift T` | new tab (this machine) |
 | `Ctrl Shift W` | close tab (ends its sessions) |
-| `Ctrl Shift Q` | quit (sessions keep running) |
+| `Ctrl Shift Q` | quit: close every window (sessions keep running) |
+| `Ctrl Alt W` | close this window on this machine (sessions keep running) |
 | `Ctrl PgDn`, `Ctrl Tab`, `Ctrl Shift →` | next tab |
 | `Ctrl PgUp`, `Ctrl Shift Tab`, `Ctrl Shift ←` | previous tab |
 | `Alt 1` … `Alt 8` | go to tab 1 … 8 |
@@ -113,7 +178,11 @@ keys, three theme colours, the terminal font, the command of a new session, and
 the update check. See [docs/config.example.toml](docs/config.example.toml).
 The file is read at start and is never shared.
 
-The workspaces are in `~/.local/state/teleportty`.
+The state is in `~/.local/state/teleportty/v2`: `workspaces/UUID.json` holds
+what is shared about a workspace (its windows), `local/UUID.json` what belongs
+to this machine. Workspace files of earlier versions (one window per
+workspace, in `~/.local/state/teleportty/workspaces`) are not read and are
+left where they are.
 
 ## Updating
 
@@ -127,7 +196,9 @@ public key built into the running program, and puts it in place of the
 installed file. The running program stays the old one; the tab bar then shows
 `Restart to apply vX.Y.Z`. Restart when it suits you, with the palette action
 `Restart to apply the update` or by quitting and starting again. The zmx
-sessions keep running through the restart and are attached again.
+sessions keep running through the restart and are attached again; the restart
+from the palette opens the windows that were open again. The note and the
+actions are there in every window.
 
 teleportty never restarts by itself.
 

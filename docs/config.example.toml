@@ -6,11 +6,18 @@
 # "key" = "action". Laid over the defaults. "none" takes a default away.
 # key    : ctrl / alt / shift with a letter, a digit, f1-f12, tab, pageup, pagedown, left, right, up, down
 #          (ctrl or alt is required; f1-f12 may stand alone)
-# action : new_tab / close_tab / quit / palette / dashboard
+# action : new_tab / close_tab / palette / dashboard
 #          next_tab / previous_tab / last_tab / goto_tab N
 #          new_split right|down / goto_split left|right|up|down
+#          close_window    close this window on this machine (it stays in the workspace; sessions keep running)
+#          quit            close every window and leave (sessions keep running)
+#          open_window     the list of windows (palette); the choice opens in a new OS window
+#          new_window / rename_window / delete_window    asked for in the palette (a name, a confirmation)
+#          move_tab        move the current tab to a window picked in the palette
+#          move_tab new    move the current tab to a new window
 #
 # "ctrl+shift+d" = "new_split right"
+# "ctrl+shift+n" = "new_window"
 # "ctrl+tab"     = "none"
 
 [theme]
