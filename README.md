@@ -268,6 +268,24 @@ program_status = false   # read neither sequence
 | `Ctrl Alt ← → ↑ ↓` | go to the pane in that direction |
 | `Ctrl Shift A` | go to the next pane that needs you |
 
+In the text fields of the app itself (the palette, the window list, the
+dashboard) the line-editing keys of a terminal work:
+
+| Key | Action |
+| --- | --- |
+| `Ctrl H` / `Ctrl D` | delete the character before / under the cursor (`Ctrl D` in an empty field: cancel) |
+| `Ctrl W`, `Alt Backspace` | delete the word before the cursor (`Ctrl W`: up to a blank) |
+| `Alt D` | delete the word after the cursor |
+| `Ctrl U` / `Ctrl K` | delete to the start / the end of the line |
+| `Ctrl Y` | put back what `Ctrl W` `U` `K`, `Alt D`, `Alt Backspace` deleted last |
+| `Ctrl A` / `Ctrl E` | start / end of the line |
+| `Ctrl B` / `Ctrl F` | one character left / right |
+| `Alt B` / `Alt F` | one word left / right |
+| `Ctrl T` | swap the two characters at the cursor |
+| `Ctrl N` / `Ctrl P` | next / previous row (`↓` / `↑`) |
+| `Ctrl J`, `Ctrl M` | `Enter` |
+| `Ctrl G`, `Ctrl [`, `Ctrl C` | `Esc` (`Ctrl C` with text selected copies it) |
+
 ## Configuration
 
 `~/.config/teleportty/config.toml` (or the file named by `TELEPORTTY_CONFIG`):
