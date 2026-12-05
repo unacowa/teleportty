@@ -1607,8 +1607,8 @@ fn palette_box(webview: Webview, x: f64, y: f64, w: f64, h: f64, r: f64) {
 }
 
 /// Lay the palette of OS window `os` over the other webviews of its window:
-/// they are darkened, and of the palette's page only its box is drawn, over
-/// a shadow.
+/// they are darkened, and of the palette's page only its box is drawn (no
+/// shadow: GTK has no blur, and the darkening sets the box off well enough).
 ///
 /// The page cannot do this itself with a transparent background: a webview
 /// drawn in software that has one shows only the parts that changed last
@@ -1640,15 +1640,6 @@ fn lay_over(palette: &Webview, os: &str) {
         let Some([x, y, w, h, r]) = rect else { return Ok(()) };
         let at = palette.allocation();
         let (x, y) = (x + at.x() as f64, y + at.y() as f64);
-        // a soft shadow below the box: wider and fainter step by step
-        cr.save()?;
-        for step in (1..=16).rev() {
-            let d = step as f64 * 3.0;
-            rounded(cr, x - d, y - d + 20.0, w + 2.0 * d, h + 2.0 * d, r + d);
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.03);
-            cr.fill()?;
-        }
-        cr.restore()?;
         // (one pixel more: the line the page draws around its box)
         cr.save()?;
         rounded(cr, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r + 1.0);

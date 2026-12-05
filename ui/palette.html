@@ -8,7 +8,7 @@
   html, body { background: transparent; }
   #scrim { position: absolute; inset: 0; background: rgba(0,0,0,.45); }
   /* Drawn in software ([ui] gpu), only the box (#pal) is seen: the window draws this page clipped to it,
-     over the darkened panes and a shadow (lay_over in main.rs). #scrim still takes the clicks beside the box. */
+     over the darkened panes (lay_over in main.rs). #scrim still takes the clicks beside the box. */
   html.box-only, .box-only body { background: var(--bg2); }
   .box-only #scrim { background: none; }
   .box-only #pal { box-shadow: 0 0 0 1px var(--line); }
