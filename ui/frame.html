@@ -6,10 +6,14 @@
 <style>
   /* One row of chrome (40px at the default size): tabs | window name, state + the one primary action (open). */
   html, body { background: var(--bg1); user-select: none; }
-  #bar { height: var(--bar-h); display: flex; align-items: center; padding: 0 calc(2 * var(--u)); gap: var(--u);
+  /* The first tab's state dot stands at --inset, in line with the pane below: the bar's left padding is the
+     inset less the tab's own (--tab-pad), so the selected tab's background starts left of the dot (4px or more
+     from the window's edge at every size). */
+  #bar { --tab-pad: calc(3 * var(--u)); height: var(--bar-h); display: flex; align-items: center;
+         padding: 0 calc(2 * var(--u)) 0 calc(var(--inset) - var(--tab-pad)); gap: var(--u);
          box-shadow: inset 0 -1px 0 var(--line); }
   #tabs { display: flex; align-items: center; gap: var(--u); min-width: 0; }
-  .tab { height: var(--ctl); display: flex; align-items: center; gap: calc(2 * var(--u)); padding: 0 var(--u) 0 calc(3 * var(--u));
+  .tab { height: var(--ctl); display: flex; align-items: center; gap: calc(2 * var(--u)); padding: 0 var(--u) 0 var(--tab-pad);
          border-radius: var(--r-in); color: var(--text2); min-width: 0; cursor: default; }
   .tab:hover { background: var(--bg2); }
   .tab.on { color: var(--text1); background: var(--bg3); }

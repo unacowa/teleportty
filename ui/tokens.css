@@ -25,6 +25,10 @@
   --bar-h:calc(10 * var(--u));           /* tab bar (the Rust side places the panes below the same height) */
   --ctl:max(24px, calc(7 * var(--u)));   /* tab, button, field */
   --hit:max(24px, calc(6 * var(--u)));   /* hit box around a small glyph: never under 24px */
+  /* left edge of the content, the same in the tab bar and in a pane: the state dot of the first tab,
+     the state dot of the pane's label line and the first terminal column start here (16px up to the
+     default size, 4 units above it) */
+  --inset:max(16px, calc(4 * var(--u)));
 }
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;background:var(--bg0);color:var(--text1);font:var(--fs)/var(--lh) var(--ui);overflow:hidden}
