@@ -54,7 +54,7 @@ const el = (tag, cls, text) => {
   return e;
 };
 
-let info = { local: "", hosts: [], open: [] };
+let info = { local: "", hosts: [], open: [], status: [] };
 let wins = { rows: [], next_name: "" };   // the windows of the workspace (win_list)
 let sessions = [];      // {host, name, created, access, clients}
 let failed = [];        // hosts that did not answer
@@ -99,6 +99,12 @@ const PLACEHOLDER = {
   rename_window: "New name of this window",
   delete_window: "Delete this window?",
 };
+
+// "Go to next pane that needs you": there only while a pane does
+const NEXT = ["Go to next pane that needs you", "next_attention", ""];
+// [host, session, status word, group] of a pane whose program reports its status or that asked for
+// attention (group under 9: it needs the user)
+const statusOf = (h, n) => info.status.find(([sh, sn]) => sh === h && sn === n);
 
 // the self-update (update.rs): its rows are there only when there is something to do
 let upd = { state: "none", version: "" };
@@ -192,13 +198,24 @@ function build() {
   }
   const out = [];
   const group = (title, rows) => { if (rows.length) out.push({ group: title }, ...rows); };
+  const actionRow = ([label, name, arg]) =>
+    ({ kind: "action", name, arg, ic: "›", label, key: KEYS[arg ? name + " " + arg : name], danger: name === "close_tab" || name === "delete_window" });
+  // a session in a window: where it is and what its program says
+  const place = (h, n) => [openIn(h, n) ? "in " + openIn(h, n)[2] : "", (statusOf(h, n) || [])[2]].filter(Boolean).join(" · ");
+
+  // first the panes that need the user, the most urgent first, and the way to walk through them
+  const needs = info.status.filter(([, , , g]) => g < 9);
+  const needing = needs.filter(([h, n]) => has(h + " " + n));
+  group("Needs you", (needs.length && has(NEXT[0]) ? [actionRow(NEXT)] : []).concat(needing.map(([h, n]) => ({
+    kind: "session", host: h, name: n, st: "ok", label: n, sub: h, sub2: place(h, n),
+  }))));
 
   // sessions: the ones in use first, then the most recently used
-  const found = sessions.filter((s) => has(s.host + " " + s.name)).sort((a, b) =>
+  const found = sessions.filter((s) => has(s.host + " " + s.name) && !needing.some(([h, n]) => h === s.host && n === s.name)).sort((a, b) =>
     (!!openIn(b.host, b.name) - !!openIn(a.host, a.name)) || ((b.access || b.created) - (a.access || a.created)));
   group("Sessions", found.map((s) => ({
     kind: "session", host: s.host, name: s.name, st: openIn(s.host, s.name) ? "ok" : "off",
-    label: s.name, sub: s.host, sub2: openIn(s.host, s.name) ? "in " + openIn(s.host, s.name)[2] : "",
+    label: s.name, sub: s.host, sub2: place(s.host, s.name),
     meta: s.access ? "used " + when(s.access) : "created " + when(s.created),
   })));
 
@@ -227,8 +244,7 @@ function build() {
   // the other windows of the workspace
   group("Windows", wins.rows.filter((w) => !w.here && has(w.name + " window")).map(winRow));
 
-  group("Actions", updateActions().concat(ACTIONS).filter(([label]) => has(label)).map(([label, name, arg]) =>
-    ({ kind: "action", name, arg, ic: "›", label, key: KEYS[arg ? name + " " + arg : name], danger: name === "close_tab" || name === "delete_window" })));
+  group("Actions", updateActions().concat(ACTIONS).filter(([label]) => has(label)).map(actionRow));
 
   // last: with the same words an action above is the likelier meaning
   group("New host", guess);

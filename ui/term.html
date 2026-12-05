@@ -13,6 +13,10 @@
   #where { position: absolute; left: var(--inset); right: 16px; top: calc(2 * var(--u)); height: var(--lh); display: flex;
            align-items: center; gap: calc(2 * var(--u)); color: var(--text3); white-space: nowrap; overflow: hidden; }
   #where .note { font: var(--fs-s)/var(--lh-s) var(--ui); color: var(--warn); }
+  /* what the program says about itself: dim like the line; waiting on the user or failed stands out */
+  #where .prog { font: var(--fs-s)/var(--lh-s) var(--ui); color: var(--text3); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  #where .prog.blocked { color: var(--accent); }
+  #where .prog.error { color: var(--danger); }
   #term { position: absolute; left: var(--inset); right: 8px; top: calc(9 * var(--u)); bottom: 8px; }
   body.active #where { color: var(--text1); }
   body.inactive #term { opacity: var(--inactive-opacity); filter: var(--inactive-filter); }

@@ -16,6 +16,8 @@
 #          move_tab        move the current tab to a window picked in the palette
 #          move_tab new    move the current tab to a new window
 #          reconnect       try the waiting connections now (panes on other machines; no key by default)
+#          next_attention  go to the next pane that needs you: a program that is blocked, failed or
+#                          finished, a bell or a notification (ctrl+shift+a)
 #
 # "ctrl+shift+d" = "new_split right"
 # "ctrl+shift+n" = "new_window"
@@ -68,6 +70,18 @@
 # so that a dead link is noticed in about ten seconds.
 # false: none of these are passed; your ssh configuration decides.
 # keepalive = false
+
+[attention]
+# Programs can report their status: OSC 7501 (Program Status Protocol: idle, working, blocked,
+# done, error) and OSC 9;4 (ConEmu progress). The pane's label line and its tab show it, a change
+# into blocked, error or done is notified, and next_attention goes to the pane.
+# From a script:
+#   printf '\033]7501;state=working\033\\'
+#   printf '\033]7501;state=blocked:kind=question:msg=%s\033\\' "$(printf 'Continue?' | base64 -w0)"
+#   printf '\033]7501;state=done\033\\'
+# Not saved, not shared. A status set before the pane was attached is not known (zmx does not repeat it).
+# false: both sequences are ignored.
+# program_status = false
 
 [update]
 # A little after start, and then once a day, teleportty asks the release server

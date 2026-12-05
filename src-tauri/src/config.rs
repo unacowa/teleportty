@@ -31,6 +31,9 @@
 //! reconnect = false           # a lost connection waits for Enter instead of coming back by itself
 //! keepalive = false           # pass no keep-alive / timeout options to ssh (~/.ssh/config decides)
 //!
+//! [attention]                 # what the programs in the panes report
+//! program_status = false      # ignore OSC 7501 and OSC 9;4 (no status on panes and tabs)
+//!
 //! [update]                    # see update.rs
 //! check = false               # never ask the release server for a newer version
 //! ```
@@ -70,6 +73,7 @@ const DEFAULT_KEYS: &[(&str, &str, &str)] = &[
     ("ctrl+alt+ArrowRight", "goto_split", "right"),
     ("ctrl+alt+ArrowUp", "goto_split", "up"),
     ("ctrl+alt+ArrowDown", "goto_split", "down"),
+    ("ctrl+shift+KeyA", "next_attention", ""),
 ];
 
 type Rgb = (u8, u8, u8);
@@ -113,6 +117,8 @@ pub struct Config {
     pub ssh_reconnect: bool,
     /// ssh gets our keep-alive and timeout options (a dead link is noticed in seconds)
     pub ssh_keepalive: bool,
+    /// keep and show what the programs in the panes report (OSC 7501, OSC 9;4)
+    pub program_status: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -129,6 +135,8 @@ struct File {
     terminal: HashMap<String, toml::Value>,
     #[serde(default)]
     ssh: HashMap<String, toml::Value>,
+    #[serde(default)]
+    attention: HashMap<String, toml::Value>,
     #[serde(default)]
     update: HashMap<String, toml::Value>,
 }
@@ -198,7 +206,7 @@ fn parse_action(text: &str) -> Option<(String, String)> {
     }
     let ok = match name {
         "new_tab" | "close_tab" | "quit" | "palette" | "dashboard" | "next_tab" | "previous_tab" | "last_tab"
-        | "reconnect" | "close_window" | "open_window" | "new_window" | "rename_window" | "delete_window" => arg.is_empty(),
+        | "reconnect" | "next_attention" | "close_window" | "open_window" | "new_window" | "rename_window" | "delete_window" => arg.is_empty(),
         // to a window picked in the palette, or straight to a new one
         "move_tab" => matches!(arg, "" | "new"),
         "new_split" => matches!(arg, "right" | "down"),
@@ -409,6 +417,17 @@ pub fn load() -> Config {
         }
     }
 
+    let mut program_status = true;
+    for (name, value) in &file.attention {
+        match (name.as_str(), value) {
+            ("program_status", toml::Value::Boolean(on)) => program_status = *on,
+            ("program_status", v) => {
+                warn(format!("[attention] program_status = {v} is not usable (write true or false; using the default)"))
+            }
+            _ => warn(format!("[attention] {name} is not a known entry (ignored)")),
+        }
+    }
+
     let mut update_check = true;
     for (name, value) in &file.update {
         match (name.as_str(), value) {
@@ -475,6 +494,7 @@ pub fn load() -> Config {
         "theme": term,
         "font": { "family": family, "size": size },
         "keys": shown,
+        "program_status": program_status,
     });
     let init_script = format!(
         "(() => {{ const d = {data}; window.__TELEPORTTY = d; \
@@ -491,5 +511,6 @@ pub fn load() -> Config {
         update_check,
         ssh_reconnect,
         ssh_keepalive,
+        program_status,
     }
 }

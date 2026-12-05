@@ -32,6 +32,7 @@
 
 mod config;
 mod share;
+mod status;
 mod theme;
 mod update;
 
@@ -362,6 +363,12 @@ struct Inner {
     marks: HashSet<u32>,
     /// titles set by the programs in the panes (OSC 0 / 2); not saved
     titles: HashMap<u32, String>,
+    /// what the programs in the panes say about themselves (status.rs); not saved, not shared
+    status: HashMap<u32, status::Records>,
+    /// per pane: when a status last went to the desktop as a notification
+    notified: HashMap<u32, Instant>,
+    /// where "go to the next pane that needs you" went last
+    last_need: Option<status::Need>,
     /// one line for the window list (e.g. `--window NAME` found nothing)
     note: String,
     /// something changed since the files were written
@@ -858,6 +865,8 @@ impl Inner {
         self.cwd.remove(&id);
         self.marks.remove(&id);
         self.titles.remove(&id);
+        self.status.remove(&id);
+        self.notified.remove(&id);
     }
 
     /// Take tab `idx` out of window `win`; the current tab stays the same
@@ -1150,6 +1159,9 @@ fn load(uuid: String, ws: Option<Workspace>, local: Local) -> Inner {
         cwd: HashMap::new(),
         marks: HashSet::new(),
         titles: HashMap::new(),
+        status: HashMap::new(),
+        notified: HashMap::new(),
+        last_need: None,
         note: String::new(),
         unsaved: false,
         index_dirty: false,
@@ -1305,8 +1317,11 @@ struct TabInfo {
     /// ok (connected) | warn (not connected, or a pane of the tab is connecting again) | site (a page)
     state: &'static str,
     panes: usize,
-    /// a pane of this tab rang or notified while the tab was not showing
+    /// a pane of this tab rang, notified or finished while the tab was not
+    /// showing, or its program is blocked or has failed (for as long as it is)
     attention: bool,
+    /// the most urgent program status of its panes: "" | working | done | error | blocked
+    status: &'static str,
     /// the title set by the program in the focused pane (OSC 0 / 2), or empty
     note: String,
 }
@@ -1333,10 +1348,13 @@ fn tabs_payload(inner: &Inner, os: &str) -> TabsPayload {
             let pane = t.layout.find(t.focus);
             let mut leaves = Vec::new();
             t.layout.leaves(&mut leaves);
+            let status = leaves.iter().filter_map(|(id, _)| inner.shown(*id)).map(|s| s.state).max_by_key(|s| s.urgency());
             TabInfo {
                 title: title(pane),
                 note: inner.titles.get(&t.focus).cloned().unwrap_or_default(),
-                attention: leaves.iter().any(|(id, _)| inner.marks.contains(id)),
+                attention: leaves.iter().any(|(id, _)| inner.marks.contains(id))
+                    || matches!(status, Some(status::State::Blocked | status::State::Error)),
+                status: status.map_or("", |s| s.name()),
                 host: match pane {
                     Some(Pane::Terminal { host, .. }) if *host != local => host.clone(),
                     _ => String::new(),
@@ -1608,6 +1626,9 @@ fn sync(app: &AppHandle, focus: Focus) {
         // (the sessions stay)
         let gone: Vec<u32> = inner.ptys.keys().filter(|id| !wanted.contains(id)).copied().collect();
         let reaped: Vec<PtyHandle> = gone.iter().filter_map(|id| inner.ptys.remove(id)).collect();
+        for id in &gone {
+            inner.drop_status(*id);
+        }
         inner.links.retain(|id, _| wanted.contains(id));
         let changed = std::mem::take(&mut inner.unsaved);
         let files = if changed { inner.state_files() } else { Vec::new() };
@@ -2043,6 +2064,8 @@ fn pty_start(
             _ => return Err("not a terminal pane".into()),
         };
         inner.links.remove(&id);
+        // whatever ran in the pane before: its status is not known to hold
+        inner.drop_status(id);
         (host, inner.ptys.remove(&id))
     };
     if let Some(mut old) = old {
@@ -2224,6 +2247,7 @@ fn pty_spawn(app: &AppHandle, id: u32, on_data: Channel<String>, cols: u16, rows
                 return;
             }
             inner.ptys.remove(&id);
+            inner.drop_status(id);
             let mut kind = exit_kind(remote, code, signal);
             if kind == Exit::Lost && !ssh_reconnect() {
                 kind = Exit::Failed;
@@ -2244,9 +2268,11 @@ fn pty_spawn(app: &AppHandle, id: u32, on_data: Channel<String>, cols: u16, rows
             Exit::Ended => sync(&app, Focus::All),
             Exit::Lost => {
                 link_wake();
+                emit_status(&app, id);
                 emit_links(&app, &[id]);
             }
             Exit::Failed => {
+                emit_status(&app, id);
                 // what ssh said is for the user to read
                 if let Some(kept) = kept.filter(|k| !k.is_empty()) {
                     let _ = on_data.send(b64(&kept));
@@ -2374,6 +2400,154 @@ async fn pane_attention(
         desktop_notify(&summary, text.trim());
     }
     Ok(())
+}
+
+/// A status that asks for the user goes to the desktop at most this often
+/// per pane (a program can change its state as fast as it can write).
+const NOTIFY_EVERY: Duration = Duration::from_secs(2);
+
+impl Inner {
+    /// What pane `id` shows of its program's status (see status.rs).
+    fn shown(&self, id: u32) -> Option<&status::Status> {
+        self.status.get(&id).and_then(|r| r.top())
+    }
+
+    /// The connection of pane `id` ended or is made again: nothing is known
+    /// of its program any more (zmx does not repeat a status when a client
+    /// attaches). True: the pane showed one.
+    fn drop_status(&mut self, id: u32) -> bool {
+        self.notified.remove(&id);
+        self.status.remove(&id).is_some_and(|r| r.top().is_some())
+    }
+
+    /// The panes of the open windows that need the user, in the order of
+    /// the windows, their tabs and panes.
+    fn needs(&self) -> Vec<status::Need> {
+        let mut out = Vec::new();
+        let mut position = 0;
+        for win in self.os.values().filter_map(|o| o.win.as_deref()) {
+            for (id, _) in self.win_leaves(win) {
+                if let Some(group) = status::need_group(self.shown(id), self.marks.contains(&id)) {
+                    out.push((id, group, position));
+                }
+                position += 1;
+            }
+        }
+        out
+    }
+}
+
+/// Tell the page of pane `id` what its label line says about the program.
+fn emit_status(app: &AppHandle, id: u32) {
+    let payload = {
+        let shared = app.state::<Shared>();
+        let inner = shared.0.lock().unwrap();
+        let shown = inner.shown(id);
+        serde_json::json!({
+            "label": format!("term-{id}"),
+            "state": shown.map_or("", |s| s.state.name()),
+            "word": shown.map(|s| s.word()).unwrap_or_default(),
+            "text": shown.map_or("", |s| s.text.as_str()),
+        })
+    };
+    let _ = app.emit_to(format!("term-{id}"), "status", payload);
+}
+
+/// The program in a pane reports its status, or something ends one. `what`:
+/// "7501" (an OSC 7501 report, `data` its payload), "9" (an OSC 9 ; 4
+/// progress report), "prompt" (a new shell prompt, OSC 133 A), "typed" (the
+/// user typed into the pane), "reset" (a full reset, RIS). The label line
+/// and the tab follow every change. A change into blocked, error or done
+/// marks a tab that is not showing and, unless the user is looking at the
+/// pane's tab, goes to the desktop.
+#[tauri::command]
+async fn pane_status(app: AppHandle, webview: Webview, what: String, data: String) -> Result<(), String> {
+    let id = pane_id(&webview)?;
+    if !app.state::<config::Config>().program_status {
+        return Ok(());
+    }
+    let (showing, asks) = {
+        let shared = app.state::<Shared>();
+        let mut inner = shared.0.lock().unwrap();
+        if !matches!(inner.find(id), Some(Pane::Terminal { .. })) {
+            return Ok(());
+        }
+        let before = inner.shown(id).cloned();
+        let records = inner.status.entry(id).or_default();
+        match what.as_str() {
+            "7501" => match status::parse_7501(&data) {
+                Some(report) => records.apply(report),
+                None => return Ok(()),
+            },
+            "9" => match status::parse_9_4(&data) {
+                Some(status) => records.progress(status),
+                None => return Ok(()),
+            },
+            "prompt" => records.prompt(),
+            "typed" => records.typed(),
+            "reset" => *records = status::Records::default(),
+            _ => return Ok(()),
+        }
+        let after = inner.shown(id).cloned();
+        if before == after {
+            return Ok(());
+        }
+        let asks = after
+            .filter(|a| a.state.asks() && before.map(|b| (b.state, b.kind)) != Some((a.state, a.kind)));
+        let showing = inner.place(id).is_some_and(|(win, tab)| inner.cur(&win) == tab);
+        if asks.is_some() && !showing {
+            inner.marks.insert(id);
+        }
+        (showing, asks)
+    };
+    emit_status(&app, id);
+    emit_tabs(&app);
+    let Some(status) = asks else { return Ok(()) };
+    if showing && webview.window().is_focused().unwrap_or(false) {
+        return Ok(());
+    }
+    let place = {
+        let shared = app.state::<Shared>();
+        let mut inner = shared.0.lock().unwrap();
+        let now = Instant::now();
+        if inner.notified.get(&id).is_some_and(|t| now.duration_since(*t) < NOTIFY_EVERY) {
+            return Ok(());
+        }
+        inner.notified.insert(id, now);
+        match inner.find(id) {
+            // (which pane it comes from is ours to say, not the program's)
+            Some(Pane::Terminal { host, session }) => format!("{host} · {session}"),
+            _ => return Ok(()),
+        }
+    };
+    desktop_notify(&format!("{place}: {}", status.word()), &status.text);
+    Ok(())
+}
+
+/// Go to the next pane that needs the user: blocked ones first, then failed
+/// ones, then finished ones not seen yet, then bells and notifications; in
+/// every tab of every window open here; after the last, the first again.
+fn next_attention(app: &AppHandle, os: &str) {
+    let target = {
+        let shared = app.state::<Shared>();
+        let mut inner = shared.0.lock().unwrap();
+        let needs = inner.needs();
+        let here = inner.win_of_os(os).and_then(|win| inner.current(&win).map(|t| t.focus));
+        // where we are in the round: where the last call went if the focus
+        // is still there (seen, it may have left the list), else the focused pane's own place
+        let at = inner
+            .last_need
+            .filter(|n| Some(n.0) == here)
+            .or_else(|| needs.iter().find(|n| Some(n.0) == here).copied());
+        let Some(next) = status::next_need(&needs, at) else { return };
+        inner.last_need = Some(next);
+        let Some(there) = inner.show_pane(next.0).and_then(|win| inner.os_of_win(&win)) else { return };
+        there
+    };
+    sync(app, Focus::Os(&target));
+    if target != os {
+        raise(app, &target);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2569,6 +2743,7 @@ fn do_action(app: AppHandle, os: String, name: String, arg: String) -> Result<()
         "quit" => return Ok(quit(&app)),
         "close_window" => return Ok(close_window(&app, &os)),
         "move_tab" => return move_tab(&app, &os, ""),
+        "next_attention" => return Ok(next_attention(&app, &os)),
         "reconnect" => {
             // the host of the focused pane; from a local pane or a site: every host
             let host = {
@@ -2930,6 +3105,11 @@ struct DashInfo {
     /// (host, session, name of the window) of the terminal panes in any
     /// window of the workspace
     open: Vec<(String, String, String)>,
+    /// (host, session, status word, group) of the terminal panes in the
+    /// windows open here whose program says something or that asked for
+    /// attention. Group: 0 blocked, 1 error, 2 done and not seen, 3 a bell
+    /// or a notification (these four need the user), 9 the others.
+    status: Vec<(String, String, String, u8)>,
 }
 
 #[tauri::command]
@@ -2955,7 +3135,22 @@ fn dash_info(state: State<Shared>) -> DashInfo {
             hosts.push(h.clone());
         }
     }
-    DashInfo { local, hosts, open }
+    let mut status = Vec::new();
+    for win in inner.os.values().filter_map(|o| o.win.as_deref()) {
+        for (id, pane) in inner.win_leaves(win) {
+            let Pane::Terminal { host, session } = pane else { continue };
+            let shown = inner.shown(id);
+            let group = status::need_group(shown, inner.marks.contains(&id));
+            let word = match (shown.map(|s| s.word()).filter(|w| !w.is_empty()), group) {
+                (Some(word), _) => word,
+                (None, Some(_)) => "asked for attention".to_string(),
+                (None, None) => continue,
+            };
+            status.push((host, session, word, group.unwrap_or(9)));
+        }
+    }
+    status.sort_by_key(|s| s.3);
+    DashInfo { local, hosts, open, status }
 }
 
 /// The zmx sessions running on a host (may take a few seconds over ssh).
@@ -3424,6 +3619,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             pty_start, pty_write, pty_resize, pane_link, link_retry, pane_focused, pane_state, get_tabs, action, refocus,
             dash_info, dash_sessions, dash_open, dash_kill, open_pane, palette_close, pane_info, pane_attention, pane_title,
+            pane_status,
             win_list, win_open, win_new, win_rename, win_delete, tab_move,
             update::get_update
         ])

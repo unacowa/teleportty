@@ -22,6 +22,8 @@
   /* asked for attention while not showing: accent bell mark, brighter name */
   .tab.attn .name { color: var(--text1); font-weight: 500; }
   .tab .bell { color: var(--accent); font-size: var(--fs-s); }
+  /* a program in the tab is working: a quiet mark, nothing moves */
+  .tab .busy { color: var(--text3); font-size: var(--fs-s); }
   .grow { flex: 1; }
   /* the name of this window (a title bar is not always there to show it) */
   #win { color: var(--text2); padding: 0 var(--u) 0 calc(3 * var(--u)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -83,7 +85,9 @@ function render(state) {
     x.title = "Close (ends the sessions)";
     x.addEventListener("mousedown", (e) => { e.stopPropagation(); act("close_tab", String(i + 1)); });
     tab.append(el("span", "st " + t.state), name);
+    // a program is blocked or failed, or something happened while the tab was not showing; else: working
     if (t.attention) { tab.classList.add("attn"); tab.appendChild(el("span", "bell", "◆")); }
+    else if (t.status === "working") tab.appendChild(el("span", "busy", "◇"));
     if (i < 9) tab.appendChild(el("span", "id n", String(i + 1)));
     tab.appendChild(x);
     const key = KEYS["goto_tab " + (i + 1)];

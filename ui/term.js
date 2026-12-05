@@ -55,6 +55,10 @@ let dead = false;
 let link = null;
 const away = () => !!link && link.state !== "up";
 
+// What the program in this pane says about itself (OSC 7501, OSC 9;4), as
+// the Rust side keeps it: { state, word, text }; null: nothing to show.
+let status = null;
+
 // Where this pane is: host and session, with the connection state.
 const where = document.getElementById("where");
 let info = null;
@@ -65,6 +69,13 @@ function showWhere() {
   const st = document.createElement("span");
   st.className = "st " + (dead || away() ? "warn" : "ok");
   where.append(st, `${info.host} · ${info.session}`);
+  if (status && !dead && !away()) {
+    // the program's own text is shown as plain text, after our word for the state
+    const prog = document.createElement("span");
+    prog.className = "prog " + status.state;
+    prog.textContent = status.word + (status.text ? ` · ${status.text}` : "");
+    where.appendChild(prog);
+  }
   let text = "";
   if (dead) {
     text = "disconnected · Enter to reconnect";
@@ -96,6 +107,7 @@ function setLink(l) {
 
 function start() {
   dead = false;
+  status = null; // (the Rust side forgets it too: zmx does not repeat it)
   showWhere();
   // a channel numbers its messages: each start needs a new one (the Rust
   // side keeps it over the reconnections of a pane on another machine)
@@ -118,6 +130,11 @@ const listening = Promise.all([
     term.write(`\r\n\x1b[0m\x1b[33m[teleportty] The connection to ${host} ended (ssh exit code ${code}). Press Enter to reconnect.\x1b[0m\r\n`);
   }),
   listen("link", (e) => { if (e.payload.label === myLabel) setLink(e.payload); }),
+  listen("status", (e) => {
+    if (e.payload.label !== myLabel) return;
+    status = e.payload.word ? e.payload : null;
+    showWhere();
+  }),
   // "Reconnect now": a pane that gave up starts again, like Enter in it
   listen("reconnect", (e) => {
     if (dead && info && (!e.payload.host || e.payload.host === info.host)) restart();
@@ -132,11 +149,37 @@ function restart() {
 // do (mark the tab, desktop notification).
 const attention = (kind, title, body) => invoke("pane_attention", { kind, title: title || "", body: body || "" });
 term.onBell(() => attention("bell"));
-// OSC 9 ; text            (iTerm2 style; "9;4;..." is a progress report, not a message)
+// The status of the program (`[attention] program_status`). The Rust side
+// reads the reports and keeps the records (status.rs); they go there one
+// after the other, in the order they came.
+const STATUS = CONF.program_status !== false;
+let reports = Promise.resolve();
+const report = (what, data) => {
+  reports = reports.then(() => invoke("pane_status", { what, data: data || "" })).catch(() => {});
+};
+// OSC 9 ; text            (iTerm2 style)
+// OSC 9 ; 4 ; st ; pr     (ConEmu: a progress report, not a message)
 term.parser.registerOscHandler(9, (data) => {
-  if (!/^\d+;/.test(data)) attention("notify", "", data);
+  if (/^4;/.test(data)) { if (STATUS) report("9", data); }
+  else if (!/^\d+;/.test(data)) attention("notify", "", data);
   return true;
 });
+if (STATUS) {
+  // OSC 7501 ; key=value : key=value …   (Program Status Protocol)
+  // OSC 7501 ; ?                         (is it supported: answered with what is accepted)
+  term.parser.registerOscHandler(7501, (data) => {
+    if (data.trim() !== "?") report("7501", data);
+    else if (!dead && !away()) {
+      invoke("pty_write", { data: "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\" });
+    }
+    return true;
+  });
+  // a new shell prompt (OSC 133 ; A) ends what was working or blocked; a full reset (RIS) ends everything
+  term.parser.registerOscHandler(133, (data) => { if (data[0] === "A") report("prompt"); return false; });
+  term.parser.registerEscHandler({ final: "c" }, () => { report("reset"); return false; });
+  // typing into the pane: what was finished or failed has been seen
+  term.onKey(() => { if (status && (status.state === "done" || status.state === "error")) report("typed"); });
+}
 // OSC 777 ; notify ; title ; body
 term.parser.registerOscHandler(777, (data) => {
   const [what, title, ...body] = data.split(";");

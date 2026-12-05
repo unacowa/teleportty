@@ -195,6 +195,61 @@ keepalive = false   # none of the options above; your ssh configuration decides
 Authentication is `ssh`'s business as before. A login that asks for a
 password asks again at every reconnection; keys in an agent do not.
 
+## Which pane needs you: program status
+
+A program can tell the terminal what state it is in, and teleportty shows it
+for every pane, on this machine or another. Two sequences are read:
+
+- OSC 7501, the [Program Status Protocol](https://control-codes.page/proposals/osc-7501/)
+  (revision 0.4): `state` is `idle`, `working`, `blocked` (with `kind`
+  `permission`, `question` or `auth`), `done`, `error` or `clear`; `progress`
+  is 0 to 100; `msg` is one line of text, base64-encoded; `id` names a record
+  when a program reports several.
+- OSC 9;4, the ConEmu progress report: 1 and 3 are working, 2 is error, 4 is
+  blocked (shown as `paused`), 0 removes it. Once a pane has sent an OSC 7501
+  report, its OSC 9;4 is no longer read.
+
+```sh
+printf '\033]7501;state=working:progress=40\033\\'
+printf '\033]7501;state=blocked:kind=permission:msg=%s\033\\' "$(printf 'Overwrite config.toml?' | base64 -w0)"
+printf '\033]7501;state=done\033\\'
+printf '\033]7501;state=clear\033\\'
+printf '\033]9;4;1;40\033\\'     # OSC 9;4: 40 %
+```
+
+- The pane's label line shows a word after the session name: `working` (with
+  the percentage), `needs permission`, `question`, `needs login`, `blocked`,
+  `paused`, `done`, `error`, then the program's text. `idle` shows nothing.
+- A tab shows the most urgent status of its panes: ◆ while one is blocked or
+  has failed, ◆ for one that finished until the tab has been seen, a quiet ◇
+  while one is working.
+- A change into blocked, error or done while you are not looking at the pane
+  sends one desktop notification (`notify-send`), at most one per pane in two
+  seconds. Working never notifies.
+- `Ctrl Shift A` (action `next_attention`) goes to the next pane that needs
+  you: blocked ones first, then failed ones, then finished ones not seen yet,
+  then bells and notifications, through every tab of every open window, and
+  round again. While a pane needs you the palette lists it first, under
+  `Needs you`; session rows show the status word.
+- A status ends when the program says so (`state=clear`, or another state),
+  on a full reset of the terminal, and when the pane's connection ends or is
+  made again. A new shell prompt (OSC 133;A) ends `working` and `blocked`;
+  typing into the pane ends `done` and `error`.
+
+Limits: zmx passes both sequences through as they are but does not repeat
+them to a client that attaches later. A status set before the pane was
+attached (teleportty restarted, the window opened again, a connection made
+again) is not shown until the program reports again. Everything in a report
+is untrusted: the limits of the specification are kept, a report over a
+limit or with a control character in its text is dropped, and text is shown
+as plain text, cut to 200 characters. The status is local: it is not saved
+and not shared. Site panes have none.
+
+```toml
+[attention]
+program_status = false   # read neither sequence
+```
+
 ## Keys
 
 | Key | Action |
@@ -211,13 +266,14 @@ password asks again at every reconnection; keys in an agent do not.
 | `Ctrl Shift O` | split right |
 | `Ctrl Shift E` | split down |
 | `Ctrl Alt ← → ↑ ↓` | go to the pane in that direction |
+| `Ctrl Shift A` | go to the next pane that needs you |
 
 ## Configuration
 
 `~/.config/teleportty/config.toml` (or the file named by `TELEPORTTY_CONFIG`):
 keys, a colour theme by name, three theme colours, how much the inactive panes are dimmed, the terminal font (`[font]`), the interface font
 (`[ui.font]`: family and base size of the tab bar, palette and lists, apart
-from the terminal's), the command of a new session, reconnection and keep-alive of panes on other machines (`[ssh]`), and the update check. See [docs/config.example.toml](docs/config.example.toml).
+from the terminal's), the command of a new session, reconnection and keep-alive of panes on other machines (`[ssh]`), the program status (`[attention]`), and the update check. See [docs/config.example.toml](docs/config.example.toml).
 The file is read at start and is never shared.
 
 No frame marks the active pane. In a tab with several panes, the terminal and
