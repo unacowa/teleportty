@@ -10,6 +10,10 @@
   --bg2:#1c1d20;   /* element, rest */
   --bg3:#25272b;   /* element, selected / hover */
   --line:rgba(255,255,255,.10);
+  /* one content inset: everything that starts at the window's left edge -
+     the first tab's state dot, the pane label line, the terminal text -
+     begins here, so the two columns read as one (#2). */
+  --inset:16px;
   --text1:#ededef; --text2:#a3a7ae; --text3:#8d9199;
   --accent:#8fa6ff;
   --ok:#5ccf9f; --warn:#e5b454; --danger:#f28b8b;
