@@ -31,6 +31,14 @@
 # family = "Hack"
 # size   = 13
 
+[ui.font]
+# The app's own text: tab bar, palette, pane labels, the window and session lists. Apart from [font].
+# family is put before the built-in families (host and session names and keys stay in the built-in monospace).
+# size is the base size in px, 10 to 24; the smaller and larger sizes, the tab bar height and the
+# row heights follow from it.
+# family = "Noto Sans"
+# size   = 13
+
 [terminal]
 # The command a new session starts with. Without it: the login shell ($SHELL).
 # No effect on sessions that already exist. On another machine it is used if it exists there, else the login shell.

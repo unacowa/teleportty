@@ -51,7 +51,11 @@ use tauri::{
     WindowEvent,
 };
 
-const BAR_H: f64 = 40.0;
+/// height of the tab bar: follows the interface font size (config.rs), set once at start
+static BAR_H: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+fn bar_h() -> f64 {
+    *BAR_H.get().unwrap_or(&config::DEFAULT_BAR_H)
+}
 /// hairline between panes (the window background shows through)
 const GAP: f64 = 1.0;
 const SESSION_PREFIX: &str = "teleportty";
@@ -1209,7 +1213,7 @@ fn window_size(app: &AppHandle, os: &str) -> Option<(f64, f64)> {
 }
 
 fn pane_area((w, h): (f64, f64)) -> Rect {
-    Rect { x: 0.0, y: BAR_H, w, h: (h - BAR_H).max(1.0) }
+    Rect { x: 0.0, y: bar_h(), w, h: (h - bar_h()).max(1.0) }
 }
 
 #[derive(Serialize, Clone)]
@@ -1410,7 +1414,7 @@ fn create_os(app: &AppHandle, plan: &Plan) {
             .initialization_script(&config.init_script)
     };
     let origin = LogicalPosition::new(0.0, 0.0);
-    let _ = window.add_child(page("frame", "frame.html"), origin, LogicalSize::new(w, BAR_H));
+    let _ = window.add_child(page("frame", "frame.html"), origin, LogicalSize::new(w, bar_h()));
     if let Ok(palette) =
         window.add_child(page("palette", "palette.html").transparent(true), origin, LogicalSize::new(w, h))
     {
@@ -1568,7 +1572,7 @@ fn sync(app: &AppHandle, focus: Focus) {
             let _ = window.add_child(builder, LogicalPosition::new(r.x, r.y), LogicalSize::new(r.w, r.h));
         }
         if let Some(frame) = app.get_webview(&chrome(&plan.os, "frame")) {
-            let _ = frame.set_size(LogicalSize::new(plan.size.0, BAR_H));
+            let _ = frame.set_size(LogicalSize::new(plan.size.0, bar_h()));
         }
         if let Some(chooser) = app.get_webview(&chrome(&plan.os, "chooser")).filter(|_| !plan.bound) {
             let _ = chooser.set_size(LogicalSize::new(plan.size.0, plan.size.1));
@@ -2918,6 +2922,7 @@ fn main() {
         }
     }
     let config = config::load();
+    let _ = BAR_H.set(config.bar_h);
     let update_check = config.update_check;
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())

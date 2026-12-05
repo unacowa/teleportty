@@ -7,29 +7,29 @@
   /* The launcher: laid over the panes. Everything that can be opened or done is a row; rows show their key. */
   html, body { background: transparent; }
   #scrim { position: absolute; inset: 0; background: rgba(0,0,0,.45); }
-  #pal { position: absolute; left: 50%; top: 104px; transform: translateX(-50%); width: min(672px, calc(100vw - 32px));
+  #pal { position: absolute; left: 50%; top: 104px; transform: translateX(-50%); width: min(calc(168 * var(--u)), calc(100vw - 32px));
          max-height: calc(100vh - 136px); display: flex; flex-direction: column; background: var(--bg2);
          border-radius: 12px; box-shadow: 0 0 0 1px var(--line), 0 24px 64px rgba(0,0,0,.6), 0 2px 8px rgba(0,0,0,.4); }
-  #q { height: 48px; flex: none; width: 100%; padding: 0 16px; font: 16px/24px var(--ui); color: var(--text1);
+  #q { height: calc(12 * var(--u)); flex: none; width: 100%; padding: 0 calc(4 * var(--u)); font: var(--fs-l)/var(--lh-l) var(--ui); color: var(--text1);
        background: transparent; border: 0; outline: 0; box-shadow: inset 0 -1px 0 var(--line); caret-color: var(--accent); }
   #q::placeholder { color: var(--text3); }
-  #list { overflow-y: auto; padding-bottom: 4px; min-height: 0; }
-  .grp { height: 32px; display: flex; align-items: flex-end; padding: 0 16px 4px; color: var(--text3); font-size: 12px; line-height: 16px; }
-  .row { height: 36px; display: flex; align-items: center; gap: 12px; padding: 0 12px; margin: 0 4px;
+  #list { overflow-y: auto; padding-bottom: var(--u); min-height: 0; }
+  .grp { height: calc(8 * var(--u)); display: flex; align-items: flex-end; padding: 0 calc(4 * var(--u)) var(--u); color: var(--text3); font-size: var(--fs-s); line-height: var(--lh-s); }
+  .row { height: calc(9 * var(--u)); display: flex; align-items: center; gap: calc(3 * var(--u)); padding: 0 calc(3 * var(--u)); margin: 0 var(--u);
          border-radius: var(--r); color: var(--text1); cursor: default; }
   .row .t { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .row .sub { color: var(--text2); margin-left: 8px; }
+  .row .sub { color: var(--text2); margin-left: calc(2 * var(--u)); }
   .row .m { color: var(--text3); white-space: nowrap; font-variant-numeric: tabular-nums; }
-  .row .ic { width: 8px; text-align: center; color: var(--text2); flex: none; }
+  .row .ic { width: calc(2 * var(--u)); text-align: center; color: var(--text2); flex: none; }
   .row.on { background: var(--bg3); }
   .row kbd { background: var(--bg3); }
   .row.on kbd { background: var(--bg1); }
   .row.danger .t { color: var(--danger); }
-  #foot { height: 36px; flex: none; box-shadow: inset 0 1px 0 var(--line); display: flex; align-items: center; gap: 16px;
-          padding: 0 16px; color: var(--text2); font-size: 12px; white-space: nowrap; overflow: hidden; }
+  #foot { height: calc(9 * var(--u)); flex: none; box-shadow: inset 0 1px 0 var(--line); display: flex; align-items: center; gap: calc(4 * var(--u));
+          padding: 0 calc(4 * var(--u)); color: var(--text2); font-size: var(--fs-s); white-space: nowrap; overflow: hidden; }
   #foot kbd { background: var(--bg3); }
   #foot .grow { flex: 1; }
-  #hints { display: flex; gap: 16px; }
+  #hints { display: flex; gap: calc(4 * var(--u)); }
   #msg { color: var(--danger); overflow: hidden; text-overflow: ellipsis; }
 </style>
 </head>

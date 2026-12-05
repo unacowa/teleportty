@@ -1,5 +1,8 @@
 /* teleportty design tokens — one set for every screen (see docs/design).
-   scale : spacing = multiples of 4px; type = 12 / 13 / 16 px, weights 400 / 500 only.
+   scale : spacing = multiples of --u (4px); type = 12 / 13 / 16 px, weights 400 / 500 only.
+           These are the sizes at the default interface font size (13px). [ui.font] in the
+           config file sets --fs (the base size) and --u (4px * size / 13, in whole px; see
+           config.rs); the type scale and every length that goes with the text follow.
    colour: one neutral scale (4 surface steps), one accent, 3 status colours.
    contrast (WCAG, computed): text1 >= 12.8, text2 >= 6.2, text3 >= 4.7 on every surface.
    shape : --r = 8px; nested elements use --r-in = 4px. */
@@ -14,19 +17,26 @@
   --accent:#8fa6ff;
   --ok:#5ccf9f; --warn:#e5b454; --danger:#f28b8b;
   --r:8px; --r-in:4px;
-  --ui:"Noto Sans CJK JP","Noto Sans",system-ui,sans-serif; --mono:"Hack",ui-monospace,monospace;
+  --ui-base:"Noto Sans CJK JP","Noto Sans",system-ui,sans-serif; --ui:var(--ui-base);
+  --mono:"Hack",ui-monospace,monospace;
+  --fs:13px; --u:4px;
+  --fs-s:calc(var(--fs) * 12 / 13); --fs-l:calc(var(--fs) * 16 / 13);          /* labels, keys / palette input */
+  --lh:calc(5 * var(--u)); --lh-s:calc(4 * var(--u)); --lh-l:calc(6 * var(--u)); /* their line heights */
+  --bar-h:calc(10 * var(--u));           /* tab bar (the Rust side places the panes below the same height) */
+  --ctl:max(24px, calc(7 * var(--u)));   /* tab, button, field */
+  --hit:max(24px, calc(6 * var(--u)));   /* hit box around a small glyph: never under 24px */
 }
 *{box-sizing:border-box}
-html,body{margin:0;height:100%;background:var(--bg0);color:var(--text1);font:13px/20px var(--ui);overflow:hidden}
+html,body{margin:0;height:100%;background:var(--bg0);color:var(--text1);font:var(--fs)/var(--lh) var(--ui);overflow:hidden}
 /* identifiers (host, session, keys) are mono; everything else is the UI font */
-.id{font:12px/16px var(--mono)}
-kbd{font:12px/16px var(--mono);color:var(--text2);background:var(--bg2);border-radius:var(--r-in);padding:0 4px;white-space:nowrap}
+.id{font:var(--fs-s)/var(--lh-s) var(--mono)}
+kbd{font:var(--fs-s)/var(--lh-s) var(--mono);color:var(--text2);background:var(--bg2);border-radius:var(--r-in);padding:0 var(--u);white-space:nowrap}
 /* state is shape + colour, never colour alone */
-.st{width:8px;height:8px;flex:none;border-radius:50%;display:inline-block}
+.st{width:calc(2 * var(--u));height:calc(2 * var(--u));flex:none;border-radius:50%;display:inline-block}
 .st.ok{background:var(--ok)}                                                    /* connected: filled */
 .st.warn{background:linear-gradient(90deg,var(--warn) 50%,transparent 50%);box-shadow:inset 0 0 0 1.5px var(--warn)} /* disconnected: half */
 .st.off{box-shadow:inset 0 0 0 1.5px var(--text3)}                              /* not open: ring */
 .st.site{border-radius:2px;box-shadow:inset 0 0 0 1.5px var(--text2)}           /* site / page: square */
 /* 24px hit box around a small glyph */
-.hit{width:24px;height:24px;display:grid;place-items:center;border-radius:var(--r-in);color:var(--text3);flex:none;cursor:default}
+.hit{width:var(--hit);height:var(--hit);display:grid;place-items:center;border-radius:var(--r-in);color:var(--text3);flex:none;cursor:default}
 .hit:hover{background:var(--bg3);color:var(--text1)}

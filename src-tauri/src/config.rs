@@ -18,6 +18,10 @@
 //! family = "Hack"
 //! size   = 13
 //!
+//! [ui.font]                   # the app's own text: tab bar, palette, pane labels, lists
+//! family = "Noto Sans"
+//! size   = 13                 # 10 to 24; heights and widths follow from it
+//!
 //! [terminal]                  # what a new session runs instead of the login shell
 //! command = "zsh -l"          # or ["zsh", "-l"]
 //!
@@ -65,13 +69,25 @@ const BACKGROUND: Rgb = (0x0f, 0x10, 0x11);
 const FOREGROUND: Rgb = (0xed, 0xed, 0xef);
 const ACCENT: Rgb = (0x8f, 0xa6, 0xff);
 
+/// The interface is laid out on a grid of `--u` (4px at the default size of
+/// 13px); the unit follows the interface font size, in whole pixels.
+const UI_SIZE: f64 = 13.0;
+fn ui_unit(size: f64) -> f64 {
+    (size * 4.0 / UI_SIZE).round()
+}
+/// tab bar height in units (`--bar-h` in ui/tokens.css is the same product)
+const BAR_UNITS: f64 = 10.0;
+pub const DEFAULT_BAR_H: f64 = 40.0;
+
 pub struct Config {
     pub keys: Vec<(String, String, String)>,
     /// colour of the hairline between panes (the window background)
     pub hairline: Rgb,
     /// run in each of the app's own pages before anything else: sets the
-    /// colours and `window.__TELEPORTTY = {theme, keys}`
+    /// colours, the interface font and `window.__TELEPORTTY = {theme, keys}`
     pub init_script: String,
+    /// height of the tab bar (px), from the interface font size
+    pub bar_h: f64,
     /// what a new session runs (empty: zmx's default, a login $SHELL)
     pub command: Vec<String>,
     /// look for a newer version (at start, then daily)
@@ -86,6 +102,8 @@ struct File {
     theme: HashMap<String, String>,
     #[serde(default)]
     font: HashMap<String, toml::Value>,
+    #[serde(default)]
+    ui: HashMap<String, toml::Value>,
     #[serde(default)]
     terminal: HashMap<String, toml::Value>,
     #[serde(default)]
@@ -272,6 +290,35 @@ pub fn load() -> Config {
         }
     }
 
+    // the interface's font ([ui.font]), apart from the terminal's; the
+    // built-in families always stay as the fallback
+    let mut ui_family: Option<String> = None;
+    let mut ui_size = UI_SIZE;
+    for (name, value) in &file.ui {
+        let toml::Value::Table(font) = value else {
+            warn(format!("[ui] {name} is not a known entry (ignored)"));
+            continue;
+        };
+        if name != "font" {
+            warn(format!("[ui.{name}] is not a known section (ignored)"));
+            continue;
+        }
+        for (name, value) in font {
+            match (name.as_str(), value) {
+                ("family", toml::Value::String(f)) if !f.trim().is_empty() => ui_family = Some(f.trim().to_string()),
+                ("size", v) => match v.as_float().or(v.as_integer().map(|i| i as f64)) {
+                    Some(n) if (10.0..=24.0).contains(&n) => ui_size = n,
+                    _ => warn(format!("[ui.font] size = {v} is not usable (a number from 10 to 24; using the default)")),
+                },
+                ("family", v) => {
+                    warn(format!("[ui.font] family = {v} is not usable (write \"Font Name\"; using the default)"))
+                }
+                _ => warn(format!("[ui.font] {name} is not a known entry (ignored)")),
+            }
+        }
+    }
+    let unit = ui_unit(ui_size);
+
     // the command of a new session: a string (split at spaces) or a list
     let mut command: Vec<String> = Vec::new();
     for (name, value) in &file.terminal {
@@ -301,7 +348,7 @@ pub fn load() -> Config {
     // surfaces step from the background toward the text colour, so the same
     // rule gives a dark or a light theme
     let luma = |c: Rgb| 0.2126 * c.0 as f64 + 0.7152 * c.1 as f64 + 0.0722 * c.2 as f64;
-    let css = [
+    let mut css = vec![
         ("--bg0", hex(bg)),
         ("--bg1", hex(mix(bg, fg, 0.03))),
         ("--bg2", hex(mix(bg, fg, 0.06))),
@@ -312,7 +359,15 @@ pub fn load() -> Config {
         ("--text3", hex(mix(fg, bg, 0.43))),
         ("--accent", hex(accent)),
         ("color-scheme", if luma(bg) < luma(fg) { "dark" } else { "light" }.to_string()),
+        // the type scale and every height in ui/tokens.css follow from these two
+        ("--fs", format!("{ui_size}px")),
+        ("--u", format!("{unit}px")),
     ];
+    if let Some(f) = &ui_family {
+        // a CSS string: backslash and quote escaped; put before the built-in families
+        let quoted = f.replace('\\', "\\\\").replace('"', "\\\"").replace(char::is_control, "");
+        css.push(("--ui", format!("\"{quoted}\", var(--ui-base)")));
+    }
     let mut shown: HashMap<String, String> = HashMap::new();
     for (combo, name, arg) in &keys {
         let action = if arg.is_empty() { name.clone() } else { format!("{name} {arg}") };
@@ -333,5 +388,5 @@ pub fn load() -> Config {
          for (const k in d.css) s.setProperty(k, d.css[k]); }}; \
          if (document.documentElement) apply(); else document.addEventListener('readystatechange', apply, {{ once: true }}); }})();"
     );
-    Config { keys, hairline: mix(bg, fg, 0.12), init_script, command, update_check }
+    Config { keys, hairline: mix(bg, fg, 0.12), init_script, bar_h: BAR_UNITS * unit, command, update_check }
 }

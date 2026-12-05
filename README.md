@@ -174,8 +174,9 @@ current tab and focused pane, its size, and when it was last used here.
 ## Configuration
 
 `~/.config/teleportty/config.toml` (or the file named by `TELEPORTTY_CONFIG`):
-keys, three theme colours, the terminal font, the command of a new session, and
-the update check. See [docs/config.example.toml](docs/config.example.toml).
+keys, three theme colours, the terminal font (`[font]`), the interface font
+(`[ui.font]`: family and base size of the tab bar, palette and lists, apart
+from the terminal's), the command of a new session, and the update check. See [docs/config.example.toml](docs/config.example.toml).
 The file is read at start and is never shared.
 
 The state is in `~/.local/state/teleportty/v2`: `workspaces/UUID.json` holds

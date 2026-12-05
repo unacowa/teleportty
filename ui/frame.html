@@ -4,33 +4,33 @@
 <meta charset="utf-8">
 <link rel="stylesheet" href="tokens.css">
 <style>
-  /* One 40px row of chrome: tabs | window name, state + the one primary action (open). */
+  /* One row of chrome (40px at the default size): tabs | window name, state + the one primary action (open). */
   html, body { background: var(--bg1); user-select: none; }
-  #bar { height: 40px; display: flex; align-items: center; padding: 0 8px; gap: 4px;
+  #bar { height: var(--bar-h); display: flex; align-items: center; padding: 0 calc(2 * var(--u)); gap: var(--u);
          box-shadow: inset 0 -1px 0 var(--line); }
-  #tabs { display: flex; align-items: center; gap: 4px; min-width: 0; }
-  .tab { height: 28px; display: flex; align-items: center; gap: 8px; padding: 0 4px 0 12px;
+  #tabs { display: flex; align-items: center; gap: var(--u); min-width: 0; }
+  .tab { height: var(--ctl); display: flex; align-items: center; gap: calc(2 * var(--u)); padding: 0 var(--u) 0 calc(3 * var(--u));
          border-radius: var(--r-in); color: var(--text2); min-width: 0; cursor: default; }
   .tab:hover { background: var(--bg2); }
   .tab.on { color: var(--text1); background: var(--bg3); }
-  .tab .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
+  .tab .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: calc(60 * var(--u)); }
   .tab .host, .tab .n { color: var(--text3); }
   /* asked for attention while not showing: accent bell mark, brighter name */
   .tab.attn .name { color: var(--text1); font-weight: 500; }
-  .tab .bell { color: var(--accent); font-size: 12px; }
+  .tab .bell { color: var(--accent); font-size: var(--fs-s); }
   .grow { flex: 1; }
   /* the name of this window (a title bar is not always there to show it) */
-  #win { color: var(--text2); padding: 0 4px 0 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-         max-width: 240px; cursor: default; }
+  #win { color: var(--text2); padding: 0 var(--u) 0 calc(3 * var(--u)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+         max-width: calc(60 * var(--u)); cursor: default; }
   #win:hover { color: var(--text1); }
-  #sync { display: flex; align-items: center; gap: 8px; color: var(--text2); padding: 0 12px; white-space: nowrap; }
+  #sync { display: flex; align-items: center; gap: calc(2 * var(--u)); color: var(--text2); padding: 0 calc(3 * var(--u)); white-space: nowrap; }
   /* a newer version: a quiet note, a click starts the update */
-  #upd { height: 28px; display: none; align-items: center; padding: 0 8px; border-radius: var(--r-in);
+  #upd { height: var(--ctl); display: none; align-items: center; padding: 0 calc(2 * var(--u)); border-radius: var(--r-in);
          color: var(--text2); white-space: nowrap; cursor: default; }
   #upd.act:hover { background: var(--bg2); color: var(--text1); }
   #upd.ready { color: var(--text1); }
   #upd.failed { color: var(--danger); }
-  #open { height: 28px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px;
+  #open { height: var(--ctl); display: flex; align-items: center; gap: calc(2 * var(--u)); padding: 0 calc(2 * var(--u)) 0 calc(3 * var(--u));
           border-radius: var(--r-in); background: var(--bg2); color: var(--text1); cursor: default; white-space: nowrap; }
   #open:hover { background: var(--bg3); }
   #open kbd { background: var(--bg3); }
@@ -39,7 +39,7 @@
 <body>
 <div id="bar">
   <div id="tabs"></div>
-  <div class="hit" id="new" title="New tab (this machine)" style="font-size:16px;color:var(--text2)">+</div>
+  <div class="hit" id="new" title="New tab (this machine)" style="font-size:var(--fs-l);color:var(--text2)">+</div>
   <div class="grow"></div>
   <div id="upd"></div>
   <div id="win" title="This window. Click to see the windows of the workspace"></div>
@@ -59,7 +59,7 @@ const el = (tag, cls, text) => {
 // the keys as set by the user (config.toml), for display
 const KEYS = (window.__TELEPORTTY || {}).keys || {};
 if (KEYS.palette) $("open").appendChild(el("kbd", "", KEYS.palette));
-else $("open").style.paddingRight = "12px";
+else $("open").style.paddingRight = "calc(3 * var(--u))";
 const act = (name, arg) => invoke("action", { name, arg: arg || "" });
 // (events reach every webview: take only the ones for this tab bar)
 const myLabel = window.__TAURI__.webview.getCurrentWebview().label;
