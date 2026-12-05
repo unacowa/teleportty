@@ -44,47 +44,89 @@ function decode(b64) {
   return out;
 }
 
-// A connection to another machine that failed or broke leaves the pane in
-// place: Enter connects again.
+// A pane on another machine whose command failed there (or whose connection
+// broke, with `[ssh] reconnect = false`) stays in place: Enter starts it again.
 let dead = false;
+// The connection of a pane on another machine, as the Rust side reports it
+// (it makes the connection, and makes it again when it is lost):
+// { state: "waiting" | "connecting" | "up", until, reason, was_up }; null: a
+// local pane. While it is not up the pane is "away": the screen stays as it
+// was, faded, and the label line says what is going on.
+let link = null;
+const away = () => !!link && link.state !== "up";
 
 // Where this pane is: host and session, with the connection state.
 const where = document.getElementById("where");
 let info = null;
 function showWhere() {
+  document.body.classList.toggle("away", away());
   if (!info) return;
   where.textContent = "";
   const st = document.createElement("span");
-  st.className = "st " + (dead ? "warn" : "ok");
+  st.className = "st " + (dead || away() ? "warn" : "ok");
   where.append(st, `${info.host} · ${info.session}`);
+  let text = "";
   if (dead) {
+    text = "disconnected · Enter to reconnect";
+  } else if (away()) {
+    text = link.was_up ? "reconnecting…" : "connecting…";
+    if (link.state === "waiting") {
+      const secs = Math.max(0, Math.ceil((link.until - Date.now()) / 1000));
+      text += ` (next try in ${secs} s) · Enter to try now`;
+    }
+    if (link.reason) text += ` · ${link.reason}`;
+  }
+  if (text) {
     const note = document.createElement("span");
     note.className = "note";
-    note.textContent = "disconnected · Enter to reconnect";
+    note.textContent = text;
     where.appendChild(note);
   }
 }
 invoke("pane_info").then((i) => { info = i; showWhere(); });
 
+// the countdown of a waiting pane
+let ticking = 0;
+function setLink(l) {
+  link = l ? { ...l, until: Date.now() + l.wait_ms } : null;
+  clearInterval(ticking);
+  if (link && link.state === "waiting") ticking = setInterval(showWhere, 500);
+  showWhere();
+}
+
 function start() {
   dead = false;
   showWhere();
-  // a channel numbers its messages: each connection needs a new one
+  // a channel numbers its messages: each start needs a new one (the Rust
+  // side keeps it over the reconnections of a pane on another machine)
   const onData = new Channel();
   onData.onmessage = (b64) => term.write(decode(b64));
   invoke("pty_start", { onData, cols: term.cols, rows: term.rows })
+    .then(() => invoke("pane_link")).then(setLink)
     .catch((e) => term.write(`\r\n[teleportty] ${e}\r\n`));
 }
 
 // (events reach every webview: take only the one for this pane)
 const myLabel = window.__TAURI__.webview.getCurrentWebview().label;
-window.__TAURI__.event.listen("pty_exit", (e) => {
-  if (e.payload.label !== myLabel) return;
-  dead = true;
-  showWhere();
-  const { code, host } = e.payload;
-  term.write(`\r\n\x1b[0m\x1b[33m[teleportty] The connection to ${host} ended (ssh exit code ${code}). Press Enter to reconnect.\x1b[0m\r\n`);
-});
+const { listen } = window.__TAURI__.event;
+const listening = Promise.all([
+  listen("pty_exit", (e) => {
+    if (e.payload.label !== myLabel) return;
+    dead = true;
+    setLink(null);
+    const { code, host } = e.payload;
+    term.write(`\r\n\x1b[0m\x1b[33m[teleportty] The connection to ${host} ended (ssh exit code ${code}). Press Enter to reconnect.\x1b[0m\r\n`);
+  }),
+  listen("link", (e) => { if (e.payload.label === myLabel) setLink(e.payload); }),
+  // "Reconnect now": a pane that gave up starts again, like Enter in it
+  listen("reconnect", (e) => {
+    if (dead && info && (!e.payload.host || e.payload.host === info.host)) restart();
+  }),
+]);
+function restart() {
+  term.reset();
+  start();
+}
 
 // Programs asking for attention, and titles. The Rust side decides what to
 // do (mark the tab, desktop notification).
@@ -104,11 +146,16 @@ term.parser.registerOscHandler(777, (data) => {
 term.onTitleChange((title) => invoke("pane_title", { title }));
 
 term.onData((data) => {
-  if (!dead) return invoke("pty_write", { data });
-  if (data === "\r") {
-    term.reset();
-    start();
+  if (dead) {
+    if (data === "\r") restart();
+    return;
   }
+  // waiting for the connection: nothing to type into; Enter tries now
+  if (link && link.state === "waiting") {
+    if (data === "\r") invoke("link_retry");
+    return;
+  }
+  invoke("pty_write", { data });
 });
 term.onResize(({ cols, rows }) => invoke("pty_resize", { cols, rows }));
 window.addEventListener("resize", refit);
@@ -125,9 +172,9 @@ function showState(state) {
   document.body.classList.toggle("active", state === "active");
   document.body.classList.toggle("inactive", state === "inactive");
 }
-window.__TAURI__.event.listen("panes", (e) => { if (myLabel in e.payload) showState(e.payload[myLabel]); });
+listen("panes", (e) => { if (myLabel in e.payload) showState(e.payload[myLabel]); });
 invoke("pane_state").then(showState);
 
 refit();
-start();
+listening.then(start);
 if (document.hasFocus()) term.focus();

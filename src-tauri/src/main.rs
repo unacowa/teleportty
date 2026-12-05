@@ -39,7 +39,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
@@ -297,6 +298,39 @@ struct PtyHandle {
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+    /// which start of the pane's command this is (a pane may be started again
+    /// while the thread of an earlier start is still winding down)
+    serial: u64,
+}
+
+/// Where the connection of a pane on another machine stands.
+#[derive(Clone, Copy, PartialEq)]
+enum LinkState {
+    /// no ssh is running; the next attempt starts at `Link::due`
+    Waiting,
+    /// ssh is running and has shown nothing yet
+    Connecting,
+    Up,
+}
+
+/// The connection of a terminal pane on another machine (see "links" below).
+/// It outlives the single ssh runs: a lost connection is made again.
+struct Link {
+    host: String,
+    /// the page's channel for output; one for all the attempts
+    on_data: Channel<String>,
+    cols: u16,
+    rows: u16,
+    state: LinkState,
+    /// attempts that failed in a row
+    failures: u32,
+    due: Instant,
+    /// since when it is up
+    since: Instant,
+    /// it has been up at least once (the pane shows a screen worth keeping)
+    was_up: bool,
+    /// the last thing ssh said when an attempt failed
+    reason: String,
 }
 
 /// An OS window of this process.
@@ -317,6 +351,11 @@ struct Inner {
     /// pane ids are unique in the process, whatever window the pane is in
     next_id: u32,
     ptys: HashMap<u32, PtyHandle>,
+    next_serial: u64,
+    /// the connections of the terminal panes on other machines that are in an open window
+    links: HashMap<u32, Link>,
+    /// per host: no attempt starts before this (they are spread out)
+    host_gate: HashMap<String, Instant>,
     /// working directory for panes that have not started yet
     cwd: HashMap<u32, String>,
     /// panes that rang the bell or sent a notification while their tab was not showing
@@ -497,6 +536,44 @@ fn remote_cmd(script: &str) -> String {
     )
 }
 
+/// `[ssh]` of the config: (reconnect, keepalive); set once at start.
+static SSH: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+fn ssh_reconnect() -> bool {
+    SSH.get().is_none_or(|s| s.0)
+}
+fn ssh_keepalive() -> bool {
+    SSH.get().is_none_or(|s| s.1)
+}
+
+/// The options every ssh of ours gets so that a dead link is noticed in
+/// about ten seconds; none with `[ssh] keepalive = false` (the user's ssh
+/// configuration decides then).
+fn keepalive_opts(on: bool) -> &'static [&'static str] {
+    if on {
+        &["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
+    } else {
+        &[]
+    }
+}
+
+/// The options of a pane's ssh.
+fn pane_ssh_opts(keepalive: bool) -> Vec<&'static str> {
+    let mut out = vec!["-t"];
+    if keepalive {
+        out.extend(["-o", "ConnectTimeout=10"]);
+        out.extend(keepalive_opts(true));
+    }
+    out
+}
+
+/// The options of the short ssh calls (list or end sessions): they never
+/// ask anything and never wait long, since the interface waits for them.
+fn call_ssh_opts(keepalive: bool) -> Vec<&'static str> {
+    let mut out = vec!["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"];
+    out.extend(keepalive_opts(keepalive));
+    out
+}
+
 /// A host name we are willing to hand to ssh (it comes from a shared
 /// workspace: never let it be read as an option).
 fn host_ok(host: &str) -> bool {
@@ -531,7 +608,7 @@ fn zmx_list(host: &str) -> Option<HashMap<String, Session>> {
         c
     } else if host_ok(host) {
         let mut c = std::process::Command::new("ssh");
-        c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", host]);
+        c.args(call_ssh_opts(ssh_keepalive())).args(["--", host]);
         c.arg(remote_cmd("zmx ls"));
         c
     } else {
@@ -588,7 +665,7 @@ fn zmx_kill(host: &str, session: &str) {
         c
     } else if host_ok(host) {
         let mut c = std::process::Command::new("ssh");
-        c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", host]);
+        c.args(call_ssh_opts(ssh_keepalive())).args(["--", host]);
         c.arg(remote_cmd(&format!("zmx kill {}", sh_quote(session))));
         c
     } else {
@@ -1067,6 +1144,9 @@ fn load(uuid: String, ws: Option<Workspace>, local: Local) -> Inner {
         next_os: 1,
         next_id: 1,
         ptys: HashMap::new(),
+        next_serial: 0,
+        links: HashMap::new(),
+        host_gate: HashMap::new(),
         cwd: HashMap::new(),
         marks: HashSet::new(),
         titles: HashMap::new(),
@@ -1222,7 +1302,7 @@ struct TabInfo {
     title: String,
     /// host of the focused pane when it is another machine, else empty
     host: String,
-    /// ok (connected) | warn (not connected) | site (a page)
+    /// ok (connected) | warn (not connected, or a pane of the tab is connecting again) | site (a page)
     state: &'static str,
     panes: usize,
     /// a pane of this tab rang or notified while the tab was not showing
@@ -1262,6 +1342,10 @@ fn tabs_payload(inner: &Inner, os: &str) -> TabsPayload {
                     _ => String::new(),
                 },
                 state: match pane {
+                    // a pane of the tab (focused or not) waits for its connection
+                    _ if leaves.iter().any(|(id, _)| inner.links.get(id).is_some_and(|l| l.state != LinkState::Up)) => {
+                        "warn"
+                    }
                     Some(Pane::Terminal { .. }) if inner.ptys.contains_key(&t.focus) => "ok",
                     Some(Pane::Terminal { .. }) => "warn",
                     _ => "site",
@@ -1524,6 +1608,7 @@ fn sync(app: &AppHandle, focus: Focus) {
         // (the sessions stay)
         let gone: Vec<u32> = inner.ptys.keys().filter(|id| !wanted.contains(id)).copied().collect();
         let reaped: Vec<PtyHandle> = gone.iter().filter_map(|id| inner.ptys.remove(id)).collect();
+        inner.links.retain(|id, _| wanted.contains(id));
         let changed = std::mem::take(&mut inner.unsaved);
         let files = if changed { inner.state_files() } else { Vec::new() };
         if !inner.local.shared {
@@ -1688,10 +1773,259 @@ fn quit(app: &AppHandle) {
 
 // ---------------------------------------------------------------- PTY
 
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
 fn pty_size(cols: u16, rows: u16) -> PtySize {
     PtySize { rows: rows.max(1), cols: cols.max(1), pixel_width: 0, pixel_height: 0 }
 }
 
+/// How the command of a terminal pane came to its end.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Exit {
+    /// the session ended: the pane goes away
+    Ended,
+    /// the connection to the other machine was lost, or could not be made
+    Lost,
+    /// the other machine was reached and the command failed there
+    Failed,
+}
+
+/// `zmx attach` ends with 0 when its session ends, is killed or is detached,
+/// and ssh passes that on; ssh itself ends with 255 when the connection
+/// fails or breaks. A local pane has no connection to lose.
+fn exit_kind(remote: bool, code: u32, signal: bool) -> Exit {
+    if !remote {
+        Exit::Ended
+    } else if signal || code == 255 {
+        Exit::Lost
+    } else if code == 0 {
+        Exit::Ended
+    } else {
+        Exit::Failed
+    }
+}
+
+// ---------------------------------------------------------------- links
+//
+// A terminal pane on another machine has a `Link` while its window is open
+// here. One thread (`link_run`) starts the ssh of every link that is due;
+// the thread that reads a pane's output puts the link back to waiting when
+// ssh ends with a lost connection. The pane's page only shows the state
+// (event `link`) and keeps its screen.
+
+/// seconds to wait after the 1st, 2nd, ... attempt in a row that failed
+const BACKOFF: [u64; 6] = [1, 2, 4, 8, 15, 30];
+/// attempts to one host start this far apart
+const STAGGER: Duration = Duration::from_millis(150);
+/// what an ssh prints first is held back this long: an attempt that fails
+/// says why and ends at once, and that belongs in the note, not on the screen
+const HOLD: Duration = Duration::from_millis(250);
+/// a connection that held this long starts the waits from the beginning
+const HELD: Duration = Duration::from_secs(10);
+/// `link_run` looks at the clocks this often ...
+const TICK: Duration = Duration::from_secs(1);
+/// ... and this much time unaccounted for means the machine was asleep
+const ASLEEP: Duration = Duration::from_secs(5);
+
+fn backoff(failures: u32) -> Duration {
+    let i = (failures.max(1) as usize - 1).min(BACKOFF.len() - 1);
+    Duration::from_secs(BACKOFF[i])
+}
+
+/// The last line of what an ssh that failed printed, as the note of the pane.
+fn reason_of(output: &[u8]) -> String {
+    let text = String::from_utf8_lossy(output);
+    let line = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("");
+    line.chars().filter(|c| !c.is_control()).take(160).collect()
+}
+
+impl Link {
+    fn new(host: String, on_data: Channel<String>, cols: u16, rows: u16, now: Instant) -> Link {
+        Link {
+            host,
+            on_data,
+            cols,
+            rows,
+            state: LinkState::Waiting,
+            failures: 0,
+            due: now,
+            since: now,
+            was_up: false,
+            reason: String::new(),
+        }
+    }
+
+    /// An attempt failed, or the connection broke: wait, then try again.
+    fn lost(&mut self, reason: String, now: Instant) {
+        if self.state == LinkState::Up && now.duration_since(self.since) >= HELD {
+            self.failures = 0;
+        }
+        self.failures += 1;
+        self.state = LinkState::Waiting;
+        self.due = now + backoff(self.failures);
+        self.reason = reason;
+    }
+}
+
+impl Inner {
+    /// The waiting links (of `host`, or all) try again now, with the waits
+    /// back at the beginning.
+    fn hurry(&mut self, host: Option<&str>, now: Instant) -> Vec<u32> {
+        let mut ids = Vec::new();
+        for (id, link) in self.links.iter_mut() {
+            if link.state == LinkState::Waiting && host.is_none_or(|h| h == link.host) {
+                link.failures = 0;
+                link.due = now;
+                ids.push(*id);
+            }
+        }
+        ids
+    }
+
+    /// The links whose attempt starts now: due, and one per host at a time
+    /// (the next one of that host `STAGGER` later). They are marked as connecting.
+    fn take_due(&mut self, now: Instant) -> Vec<u32> {
+        let mut due: Vec<u32> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.state == LinkState::Waiting && l.due <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        due.sort();
+        let mut out = Vec::new();
+        for id in due {
+            let Some(link) = self.links.get_mut(&id) else { continue };
+            if self.host_gate.get(&link.host).is_some_and(|gate| *gate > now) {
+                continue;
+            }
+            self.host_gate.insert(link.host.clone(), now + STAGGER);
+            link.state = LinkState::Connecting;
+            out.push(id);
+        }
+        out
+    }
+
+    /// How long until `take_due` has something to give (at most `TICK`).
+    fn next_due(&self, now: Instant) -> Duration {
+        self.links
+            .values()
+            .filter(|l| l.state == LinkState::Waiting)
+            .map(|l| l.due.max(self.host_gate.get(&l.host).copied().unwrap_or(l.due)))
+            .map(|at| at.saturating_duration_since(now))
+            .min()
+            .map_or(TICK, |d| d.min(TICK))
+    }
+}
+
+/// Wakes `link_run` (a link became due, or should be looked at now).
+static LINK_WAKE: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+fn link_wake() {
+    if let Some(tx) = LINK_WAKE.get() {
+        let _ = tx.send(());
+    }
+}
+
+/// What the page of pane `id` shows about its connection; None: nothing
+/// (a local pane, or one whose connection is not ours to make again).
+fn link_payload(inner: &Inner, id: u32, now: Instant) -> Option<serde_json::Value> {
+    let link = inner.links.get(&id)?;
+    Some(serde_json::json!({
+        "label": format!("term-{id}"),
+        "state": match link.state {
+            LinkState::Waiting => "waiting",
+            LinkState::Connecting => "connecting",
+            LinkState::Up => "up",
+        },
+        "wait_ms": link.due.saturating_duration_since(now).as_millis() as u64,
+        "reason": link.reason,
+        "was_up": link.was_up,
+    }))
+}
+
+/// Tell the pages of these panes, and the tab bars, where the connections stand.
+fn emit_links(app: &AppHandle, ids: &[u32]) {
+    let payloads: Vec<(u32, serde_json::Value)> = {
+        let shared = app.state::<Shared>();
+        let inner = shared.0.lock().unwrap();
+        let now = Instant::now();
+        ids.iter().filter_map(|id| Some((*id, link_payload(&inner, *id, now)?))).collect()
+    };
+    for (id, p) in payloads {
+        let _ = app.emit_to(format!("term-{id}"), "link", p);
+    }
+    emit_tabs(app);
+}
+
+/// The thread behind the links: starts the attempts that are due, and
+/// notices that the machine was asleep (more time passed than it waited
+/// for, on the clock that stops during sleep or on the one that does not):
+/// every waiting link then tries at once.
+fn link_run(app: AppHandle, rx: std::sync::mpsc::Receiver<()>) {
+    let (mut mono, mut wall) = (Instant::now(), SystemTime::now());
+    loop {
+        let wait = app.state::<Shared>().0.lock().unwrap().next_due(Instant::now());
+        let _ = rx.recv_timeout(wait);
+        while rx.try_recv().is_ok() {}
+        let passed = mono.elapsed().max(wall.elapsed().unwrap_or_default());
+        (mono, wall) = (Instant::now(), SystemTime::now());
+        let (mut changed, starts) = {
+            let shared = app.state::<Shared>();
+            let mut inner = shared.0.lock().unwrap();
+            let woken = if passed > wait + ASLEEP { inner.hurry(None, mono) } else { Vec::new() };
+            let starts: Vec<(u32, Channel<String>, u16, u16)> = inner
+                .take_due(mono)
+                .into_iter()
+                .filter_map(|id| inner.links.get(&id).map(|l| (id, l.on_data.clone(), l.cols, l.rows)))
+                .collect();
+            (woken, starts)
+        };
+        for (id, on_data, cols, rows) in starts {
+            changed.push(id);
+            if let Err(e) = pty_spawn(&app, id, on_data, cols, rows) {
+                if let Some(link) = app.state::<Shared>().0.lock().unwrap().links.get_mut(&id) {
+                    link.lost(e, Instant::now());
+                }
+            }
+        }
+        if !changed.is_empty() {
+            emit_links(&app, &changed);
+        }
+    }
+}
+
+/// Try the waiting connections (to `host`, or all) now; panes that gave up
+/// (`pty_exit`) start again too.
+fn reconnect_now(app: &AppHandle, host: Option<&str>) {
+    let ids = app.state::<Shared>().0.lock().unwrap().hurry(host, Instant::now());
+    link_wake();
+    emit_links(app, &ids);
+    let _ = app.emit("reconnect", serde_json::json!({ "host": host.unwrap_or("") }));
+}
+
+/// Enter in a pane that waits for its connection: try now, and with it the
+/// other panes of that host.
+#[tauri::command]
+fn link_retry(app: AppHandle, webview: Webview, state: State<Shared>) -> Result<(), String> {
+    let id = pane_id(&webview)?;
+    let host = state.0.lock().unwrap().links.get(&id).map(|l| l.host.clone());
+    if let Some(host) = host {
+        reconnect_now(&app, Some(&host));
+    }
+    Ok(())
+}
+
+/// What a terminal page asks after starting: where its connection stands.
+#[tauri::command]
+fn pane_link(webview: Webview, state: State<Shared>) -> Option<serde_json::Value> {
+    let id = pane_id(&webview).ok()?;
+    link_payload(&state.0.lock().unwrap(), id, Instant::now())
+}
+
+/// A terminal page (new, or loaded again) wants its pane's command running.
+/// A local pane gets it at once; a pane on another machine gets a link, and
+/// `link_run` makes the connection, now and whenever it is lost.
 #[tauri::command]
 fn pty_start(
     app: AppHandle,
@@ -1702,21 +2036,45 @@ fn pty_start(
     rows: u16,
 ) -> Result<(), String> {
     let id = pane_id(&webview)?;
-    let (host, session, cwd, old) = {
+    let (host, old) = {
         let mut inner = state.0.lock().unwrap();
+        let host = match inner.find(id) {
+            Some(Pane::Terminal { host, .. }) => host.clone(),
+            _ => return Err("not a terminal pane".into()),
+        };
+        inner.links.remove(&id);
+        (host, inner.ptys.remove(&id))
+    };
+    if let Some(mut old) = old {
+        let _ = old.killer.kill(); // the page was reloaded
+    }
+    if host == local_host() {
+        return pty_spawn(&app, id, on_data, cols, rows);
+    }
+    if !host_ok(&host) {
+        return Err(format!("host name not accepted: {host}"));
+    }
+    state.0.lock().unwrap().links.insert(id, Link::new(host, on_data, cols, rows, Instant::now()));
+    link_wake();
+    emit_links(&app, &[id]);
+    Ok(())
+}
+
+/// Run the command of terminal pane `id` in a new pty: `zmx attach` here,
+/// or ssh running it on the pane's host (one attempt of its link).
+fn pty_spawn(app: &AppHandle, id: u32, on_data: Channel<String>, cols: u16, rows: u16) -> Result<(), String> {
+    let (host, session, cwd) = {
+        let shared = app.state::<Shared>();
+        let mut inner = shared.0.lock().unwrap();
         let (host, session) = match inner.find(id) {
             Some(Pane::Terminal { host, session }) => (host.clone(), session.clone()),
             _ => return Err("not a terminal pane".into()),
         };
-        (host, session, inner.cwd.remove(&id), inner.ptys.remove(&id))
+        // (on another machine it is wanted until an attempt gets through)
+        let cwd = if host == local_host() { inner.cwd.remove(&id) } else { inner.cwd.get(&id).cloned() };
+        (host, session, cwd)
     };
     let remote = host != local_host();
-    if remote && !host_ok(&host) {
-        return Err(format!("host name not accepted: {host}"));
-    }
-    if let Some(mut old) = old {
-        let _ = old.killer.kill(); // the page was reloaded
-    }
 
     let pair = native_pty_system().openpty(pty_size(cols, rows)).map_err(|e| e.to_string())?;
     let command = app.state::<config::Config>().command.clone();
@@ -1726,8 +2084,8 @@ fn pty_start(
         // lookup, keys and agent are ssh's business, not ours.
         let cd = cwd.map(|c| format!("cd {} 2>/dev/null; ", sh_quote(&c))).unwrap_or_default();
         cmd = CommandBuilder::new("ssh");
-        cmd.args(["-t", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"]);
-        cmd.args(["-o", "ServerAliveCountMax=3", "--", &host]);
+        cmd.args(pane_ssh_opts(ssh_keepalive()));
+        cmd.args(["--", &host]);
         let name = sh_quote(&session);
         // the user's command for new sessions, if that machine has it
         let with_command = match command.first() {
@@ -1785,52 +2143,121 @@ fn pty_start(
     let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-    let handle = PtyHandle {
+    let mut handle = PtyHandle {
         writer: pair.master.take_writer().map_err(|e| e.to_string())?,
         killer: child.clone_killer(),
         master: pair.master,
+        serial: 0,
     };
-    state.0.lock().unwrap().ptys.insert(id, handle);
-    emit_tabs(&app);
+    let serial = {
+        let shared = app.state::<Shared>();
+        let mut inner = shared.0.lock().unwrap();
+        // (the pane may have been closed while ssh was being started)
+        if remote && inner.links.get(&id).is_none_or(|l| l.state != LinkState::Connecting) {
+            let _ = handle.killer.kill();
+            return Ok(());
+        }
+        inner.next_serial += 1;
+        handle.serial = inner.next_serial;
+        inner.ptys.insert(id, handle);
+        inner.next_serial
+    };
+    emit_tabs(app);
+    let app = app.clone();
 
+    // What the ssh of an attempt says first is held back for a moment (see `HOLD`).
+    let held: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(remote.then(Vec::new)));
     std::thread::spawn(move || {
-        let b64 = base64::engine::general_purpose::STANDARD;
         let mut buf = [0u8; 65536];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if on_data.send(b64.encode(&buf[..n])).is_err() {
+                    let mut holding = held.lock().unwrap();
+                    if let Some(kept) = holding.as_mut() {
+                        if kept.is_empty() {
+                            let (held, on_data, app) = (held.clone(), on_data.clone(), app.clone());
+                            std::thread::spawn(move || {
+                                std::thread::sleep(HOLD);
+                                let Some(kept) = held.lock().unwrap().take() else { return };
+                                // still running: the connection is there (or ssh is asking something)
+                                let _ = on_data.send(b64(&kept));
+                                {
+                                    let shared = app.state::<Shared>();
+                                    let mut inner = shared.0.lock().unwrap();
+                                    if !inner.ptys.get(&id).is_some_and(|p| p.serial == serial) {
+                                        return;
+                                    }
+                                    inner.cwd.remove(&id);
+                                    if let Some(link) = inner.links.get_mut(&id) {
+                                        link.state = LinkState::Up;
+                                        link.since = Instant::now();
+                                        link.was_up = true;
+                                        link.reason.clear();
+                                    }
+                                }
+                                emit_links(&app, &[id]);
+                            });
+                        }
+                        kept.extend_from_slice(&buf[..n]);
+                    } else if on_data.send(b64(&buf[..n])).is_err() {
                         break;
                     }
                 }
             }
         }
-        let code = child.wait().map(|s| s.exit_code()).unwrap_or(255);
+        let (code, signal) = match child.wait() {
+            Ok(status) => (status.exit_code(), status.signal().is_some()),
+            Err(_) => (255, false),
+        };
+        let kept = held.lock().unwrap().take();
         // Still registered: it ended by itself. If we killed the client (tab
-        // closed, pane gone remotely), the entry is already gone.
+        // closed, pane gone remotely, started again), the entry is not ours.
         // The session ended (local, or remote with a clean exit): the pane
-        // goes away. A remote connection that failed or broke: the pane
-        // stays and offers to reconnect.
-        let (registered, ended) = {
+        // goes away. A connection that failed or broke is made again. A
+        // remote command that failed (or `[ssh] reconnect = false`): the
+        // pane stays and offers to try again.
+        let kind = {
             let shared = app.state::<Shared>();
             let mut inner = shared.0.lock().unwrap();
-            let registered = inner.ptys.remove(&id).is_some();
-            let ended = registered && (!remote || code == 0);
-            if ended {
+            if !inner.ptys.get(&id).is_some_and(|p| p.serial == serial) {
+                return;
+            }
+            inner.ptys.remove(&id);
+            let mut kind = exit_kind(remote, code, signal);
+            if kind == Exit::Lost && !ssh_reconnect() {
+                kind = Exit::Failed;
+            }
+            match (kind, inner.links.get_mut(&id)) {
+                (Exit::Lost, Some(link)) => link.lost(reason_of(kept.as_deref().unwrap_or_default()), Instant::now()),
+                (Exit::Lost, None) => kind = Exit::Failed,
+                _ => {
+                    inner.links.remove(&id);
+                }
+            }
+            if kind == Exit::Ended {
                 inner.remove_pane(id);
             }
-            (registered, ended)
+            kind
         };
-        if ended {
-            sync(&app, Focus::All);
-        } else if registered {
-            emit_tabs(&app);
-            let _ = app.emit_to(
-                format!("term-{id}"),
-                "pty_exit",
-                serde_json::json!({ "label": format!("term-{id}"), "code": code, "host": host }),
-            );
+        match kind {
+            Exit::Ended => sync(&app, Focus::All),
+            Exit::Lost => {
+                link_wake();
+                emit_links(&app, &[id]);
+            }
+            Exit::Failed => {
+                // what ssh said is for the user to read
+                if let Some(kept) = kept.filter(|k| !k.is_empty()) {
+                    let _ = on_data.send(b64(&kept));
+                }
+                emit_tabs(&app);
+                let _ = app.emit_to(
+                    format!("term-{id}"),
+                    "pty_exit",
+                    serde_json::json!({ "label": format!("term-{id}"), "code": code, "host": host }),
+                );
+            }
         }
     });
     Ok(())
@@ -1848,7 +2275,12 @@ fn pty_write(webview: Webview, state: State<Shared>, data: String) -> Result<(),
 #[tauri::command]
 fn pty_resize(webview: Webview, state: State<Shared>, cols: u16, rows: u16) -> Result<(), String> {
     let id = pane_id(&webview)?;
-    if let Some(p) = state.0.lock().unwrap().ptys.get(&id) {
+    let mut inner = state.0.lock().unwrap();
+    // (the next attempt of a pane that is away starts with this size)
+    if let Some(link) = inner.links.get_mut(&id) {
+        (link.cols, link.rows) = (cols, rows);
+    }
+    if let Some(p) = inner.ptys.get(&id) {
         p.master.resize(pty_size(cols, rows)).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -2137,6 +2569,16 @@ fn do_action(app: AppHandle, os: String, name: String, arg: String) -> Result<()
         "quit" => return Ok(quit(&app)),
         "close_window" => return Ok(close_window(&app, &os)),
         "move_tab" => return move_tab(&app, &os, ""),
+        "reconnect" => {
+            // the host of the focused pane; from a local pane or a site: every host
+            let host = {
+                let shared = app.state::<Shared>();
+                let mut inner = shared.0.lock().unwrap();
+                let focus = inner.current(&win).map(|t| t.focus);
+                Some(inner.host_of(focus)).filter(|h| *h != local_host())
+            };
+            return Ok(reconnect_now(&app, host.as_deref()));
+        }
         _ => {}
     }
     let size = window_size(&app, &os).unwrap_or(DEFAULT_SIZE);
@@ -2968,6 +3410,7 @@ fn main() {
     }
     let config = config::load();
     let _ = BAR_H.set(config.bar_h);
+    let _ = SSH.set((config.ssh_reconnect, config.ssh_keepalive));
     let update_check = config.update_check;
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -2979,7 +3422,7 @@ fn main() {
     }
     builder
         .invoke_handler(tauri::generate_handler![
-            pty_start, pty_write, pty_resize, pane_focused, pane_state, get_tabs, action, refocus,
+            pty_start, pty_write, pty_resize, pane_link, link_retry, pane_focused, pane_state, get_tabs, action, refocus,
             dash_info, dash_sessions, dash_open, dash_kill, open_pane, palette_close, pane_info, pane_attention, pane_title,
             win_list, win_open, win_new, win_rename, win_delete, tab_move,
             update::get_update
@@ -2991,9 +3434,96 @@ fn main() {
             if let Some((uuid, rx)) = share.take() {
                 tauri::async_runtime::spawn(share::run(app.handle().clone(), uuid, rx));
             }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = LINK_WAKE.set(tx);
+            let handle = app.handle().clone();
+            std::thread::spawn(move || link_run(handle, rx));
             update::start(app.handle(), update_check);
             Ok(())
         })
         .run(tauri::generate_context!())
         .expect("error while running teleportty");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_between_attempts() {
+        let secs: Vec<u64> = (1..=9).map(|n| backoff(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 15, 30, 30, 30, 30]);
+        assert_eq!(backoff(0).as_secs(), 1);
+        assert_eq!(backoff(u32::MAX).as_secs(), 30);
+    }
+
+    #[test]
+    fn ended_or_lost() {
+        // a local pane has nothing to reconnect to, whatever the status
+        assert_eq!(exit_kind(false, 0, false), Exit::Ended);
+        assert_eq!(exit_kind(false, 255, false), Exit::Ended);
+        assert_eq!(exit_kind(false, 1, true), Exit::Ended);
+        // remote: zmx attach ended (session over, killed, detached)
+        assert_eq!(exit_kind(true, 0, false), Exit::Ended);
+        // ssh's own failure, or ssh killed
+        assert_eq!(exit_kind(true, 255, false), Exit::Lost);
+        assert_eq!(exit_kind(true, 1, true), Exit::Lost);
+        assert_eq!(exit_kind(true, 0, true), Exit::Lost);
+        // the remote command failed (zmx missing there, ...)
+        assert_eq!(exit_kind(true, 127, false), Exit::Failed);
+        assert_eq!(exit_kind(true, 1, false), Exit::Failed);
+    }
+
+    #[test]
+    fn reason_is_the_last_line() {
+        assert_eq!(reason_of(b"ssh: connect to host h port 22: Connection refused\r\n"), "ssh: connect to host h port 22: Connection refused");
+        assert_eq!(reason_of(b"one\r\ntwo\x1b[0m\r\n\r\n"), "two[0m");
+        assert_eq!(reason_of(b""), "");
+    }
+
+    fn link(host: &str, now: Instant) -> Link {
+        Link::new(host.into(), Channel::new(|_| Ok(())), 80, 24, now)
+    }
+
+    #[test]
+    fn link_waits_grow_and_start_again() {
+        let t0 = Instant::now();
+        let mut l = link("h", t0);
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            l.state = LinkState::Connecting;
+            l.lost(String::new(), t0);
+            waits.push(l.due.duration_since(t0).as_secs());
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 15, 30, 30, 30]);
+        // up, but not for long: the waits go on from where they were
+        (l.state, l.since) = (LinkState::Up, t0);
+        l.lost(String::new(), t0 + Duration::from_secs(3));
+        assert_eq!(l.failures, 9);
+        // a connection that held: from the beginning
+        (l.state, l.since) = (LinkState::Up, t0);
+        l.lost(String::new(), t0 + HELD);
+        assert_eq!((l.failures, l.due), (1, t0 + HELD + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn attempts_to_one_host_are_spread() {
+        let t0 = Instant::now();
+        let mut inner = load("u".into(), None, Local::default());
+        for (id, host) in [(1, "a"), (2, "a"), (3, "b"), (4, "a")] {
+            inner.links.insert(id, link(host, t0));
+        }
+        inner.links.get_mut(&4).unwrap().due = t0 + Duration::from_secs(8);
+        assert_eq!(inner.take_due(t0), [1, 3]);
+        assert_eq!(inner.next_due(t0), STAGGER);
+        assert_eq!(inner.take_due(t0 + STAGGER / 2), [0u32; 0]);
+        assert_eq!(inner.take_due(t0 + STAGGER), [2]);
+        assert_eq!(inner.next_due(t0 + STAGGER), TICK);
+        // "now": only the waiting ones of that host, with the waits reset
+        inner.links.get_mut(&4).unwrap().failures = 4;
+        assert_eq!(inner.hurry(Some("b"), t0), [0u32; 0]);
+        assert_eq!(inner.hurry(Some("a"), t0 + TICK), [4]);
+        assert_eq!(inner.links[&4].failures, 0);
+        assert_eq!(inner.take_due(t0 + TICK), [4]);
+    }
 }

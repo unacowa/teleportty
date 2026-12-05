@@ -16,6 +16,9 @@
   #term { position: absolute; left: var(--inset); right: 8px; top: calc(9 * var(--u)); bottom: 8px; }
   body.active #where { color: var(--text1); }
   body.inactive #term { opacity: var(--inactive-opacity); filter: var(--inactive-filter); }
+  /* A pane on another machine whose connection is being made (again): the last screen stays, faded the
+     same way, whether the pane is the active one or not; the label line says what is going on. */
+  body.away #term { opacity: var(--inactive-opacity); filter: var(--inactive-filter); }
 </style>
 </head>
 <body>

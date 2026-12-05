@@ -27,6 +27,10 @@
 //! [terminal]                  # what a new session runs instead of the login shell
 //! command = "zsh -l"          # or ["zsh", "-l"]
 //!
+//! [ssh]                       # panes on other machines
+//! reconnect = false           # a lost connection waits for Enter instead of coming back by itself
+//! keepalive = false           # pass no keep-alive / timeout options to ssh (~/.ssh/config decides)
+//!
 //! [update]                    # see update.rs
 //! check = false               # never ask the release server for a newer version
 //! ```
@@ -105,6 +109,10 @@ pub struct Config {
     pub command: Vec<String>,
     /// look for a newer version (at start, then daily)
     pub update_check: bool,
+    /// a pane on another machine whose connection was lost connects again by itself
+    pub ssh_reconnect: bool,
+    /// ssh gets our keep-alive and timeout options (a dead link is noticed in seconds)
+    pub ssh_keepalive: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -119,6 +127,8 @@ struct File {
     ui: HashMap<String, toml::Value>,
     #[serde(default)]
     terminal: HashMap<String, toml::Value>,
+    #[serde(default)]
+    ssh: HashMap<String, toml::Value>,
     #[serde(default)]
     update: HashMap<String, toml::Value>,
 }
@@ -188,7 +198,7 @@ fn parse_action(text: &str) -> Option<(String, String)> {
     }
     let ok = match name {
         "new_tab" | "close_tab" | "quit" | "palette" | "dashboard" | "next_tab" | "previous_tab" | "last_tab"
-        | "close_window" | "open_window" | "new_window" | "rename_window" | "delete_window" => arg.is_empty(),
+        | "reconnect" | "close_window" | "open_window" | "new_window" | "rename_window" | "delete_window" => arg.is_empty(),
         // to a window picked in the palette, or straight to a new one
         "move_tab" => matches!(arg, "" | "new"),
         "new_split" => matches!(arg, "right" | "down"),
@@ -387,6 +397,18 @@ pub fn load() -> Config {
         command.clear();
     }
 
+    let (mut ssh_reconnect, mut ssh_keepalive) = (true, true);
+    for (name, value) in &file.ssh {
+        match (name.as_str(), value) {
+            ("reconnect", toml::Value::Boolean(on)) => ssh_reconnect = *on,
+            ("keepalive", toml::Value::Boolean(on)) => ssh_keepalive = *on,
+            ("reconnect" | "keepalive", v) => {
+                warn(format!("[ssh] {name} = {v} is not usable (write true or false; using the default)"))
+            }
+            _ => warn(format!("[ssh] {name} is not a known entry (ignored)")),
+        }
+    }
+
     let mut update_check = true;
     for (name, value) in &file.update {
         match (name.as_str(), value) {
@@ -460,5 +482,14 @@ pub fn load() -> Config {
          for (const k in d.css) s.setProperty(k, d.css[k]); }}; \
          if (document.documentElement) apply(); else document.addEventListener('readystatechange', apply, {{ once: true }}); }})();"
     );
-    Config { keys, hairline: mix(bg, fg, 0.12), init_script, bar_h: BAR_UNITS * unit, command, update_check }
+    Config {
+        keys,
+        hairline: mix(bg, fg, 0.12),
+        init_script,
+        bar_h: BAR_UNITS * unit,
+        command,
+        update_check,
+        ssh_reconnect,
+        ssh_keepalive,
+    }
 }

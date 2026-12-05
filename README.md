@@ -155,6 +155,46 @@ the windows that are open here at once, to the others in the list.
 Not shared, for this machine only: which windows are open, each window's
 current tab and focused pane, its size, and when it was last used here.
 
+## Other machines: connections that come back
+
+A terminal pane on another machine is an `ssh` to that machine running
+`zmx attach`. The session lives there and is not touched by what happens to
+the connection. When a connection is lost (the laptop slept, the network
+changed, the link is bad) or cannot be made (the machine is not reachable
+yet), the pane connects again by itself:
+
+- It tries again after 1, 2, 4, 8, 15 and then every 30 seconds, for as long
+  as the pane is open. Panes in tabs that are not showing do the same.
+  Attempts to one machine start a little apart.
+- It tries at once when teleportty notices that this machine was asleep, when
+  `Enter` is pressed in the waiting pane, and on `Reconnect now` in the
+  palette (action `reconnect`; no key by default). The last two are for every
+  waiting pane of that machine.
+- While it is away the pane keeps its last screen, faded, and its label line
+  says `reconnecting… (next try in 8 s)` with what `ssh` last said. The tab's
+  dot is half filled while one of its panes is away. Typing is dropped. When
+  the connection is back, zmx draws the screen again.
+- A session that ended (`exit`, or it was ended from elsewhere) closes its
+  pane as before: `ssh` ending with status 0 is the end of the session,
+  status 255 or a signal is a lost connection. Any other status (for example
+  zmx missing on that machine) leaves the pane with the message and
+  `Enter to reconnect`.
+- If the other machine was restarted in between, the session is gone: the
+  pane comes back with a new session of the same name.
+
+So that a dead link is noticed in about ten seconds, teleportty starts `ssh`
+with `-o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ConnectTimeout=10`.
+Both can be turned off:
+
+```toml
+[ssh]
+reconnect = false   # a lost connection waits for Enter in the pane
+keepalive = false   # none of the options above; your ssh configuration decides
+```
+
+Authentication is `ssh`'s business as before. A login that asks for a
+password asks again at every reconnection; keys in an agent do not.
+
 ## Keys
 
 | Key | Action |
@@ -177,7 +217,7 @@ current tab and focused pane, its size, and when it was last used here.
 `~/.config/teleportty/config.toml` (or the file named by `TELEPORTTY_CONFIG`):
 keys, a colour theme by name, three theme colours, how much the inactive panes are dimmed, the terminal font (`[font]`), the interface font
 (`[ui.font]`: family and base size of the tab bar, palette and lists, apart
-from the terminal's), the command of a new session, and the update check. See [docs/config.example.toml](docs/config.example.toml).
+from the terminal's), the command of a new session, reconnection and keep-alive of panes on other machines (`[ssh]`), and the update check. See [docs/config.example.toml](docs/config.example.toml).
 The file is read at start and is never shared.
 
 No frame marks the active pane. In a tab with several panes, the terminal and

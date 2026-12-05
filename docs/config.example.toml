@@ -15,6 +15,7 @@
 #          new_window / rename_window / delete_window    asked for in the palette (a name, a confirmation)
 #          move_tab        move the current tab to a window picked in the palette
 #          move_tab new    move the current tab to a new window
+#          reconnect       try the waiting connections now (panes on other machines; no key by default)
 #
 # "ctrl+shift+d" = "new_split right"
 # "ctrl+shift+n" = "new_window"
@@ -55,6 +56,18 @@
 # The command a new session starts with. Without it: the login shell ($SHELL).
 # No effect on sessions that already exist. On another machine it is used if it exists there, else the login shell.
 # command = "zsh -l"        # or ["zsh", "-l"]
+
+[ssh]
+# Panes on other machines.
+# reconnect: a pane whose connection was lost, or could not be made, connects again by itself
+# (after 1, 2, 4, 8, 15, then every 30 seconds; at once after this machine slept, on Enter in the
+# pane, and on the action "reconnect"). Meanwhile it keeps its last screen, faded.
+# false: the pane waits for Enter.
+# reconnect = false
+# keepalive: ssh is started with -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ConnectTimeout=10,
+# so that a dead link is noticed in about ten seconds.
+# false: none of these are passed; your ssh configuration decides.
+# keepalive = false
 
 [update]
 # A little after start, and then once a day, teleportty asks the release server
