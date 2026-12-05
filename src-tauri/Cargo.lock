@@ -4353,7 +4353,7 @@ dependencies = [
 
 [[package]]
 name = "teleportty"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "gtk",
@@ -4371,6 +4371,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "uuid",
+ "webkit2gtk",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 [package]
 name = "teleportty"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 license = "MIT"
 
@@ -24,4 +24,5 @@ sha2 = "0.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
+webkit2gtk = "3.1"
 libc = "0.2"

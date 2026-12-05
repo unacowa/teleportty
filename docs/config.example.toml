@@ -46,6 +46,15 @@
 # family = "Hack"
 # size   = 13
 
+[ui]
+# Which views are drawn with the GPU. A view drawn with the GPU keeps several pictures of its own
+# size in GPU memory, also while it is hidden (another tab, the closed palette): well over 1 GB for
+# a few tabs on a 4K screen. Drawn in software it keeps none, at the price of a little more main memory.
+#   "sites"  site panes only; the app's own views (tab bar, palette, lists, terminals) in software (default)
+#   "off"    no view (a site that asks for WebGL still gets it)
+#   "on"     every view, as in 0.7 and before
+# gpu = "sites"
+
 [ui.font]
 # The app's own text: tab bar, palette, pane labels, the window and session lists. Apart from [font].
 # family is put before the built-in families (host and session names and keys stay in the built-in monospace).

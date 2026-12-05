@@ -7,6 +7,11 @@
   /* The launcher: laid over the panes. Everything that can be opened or done is a row; rows show their key. */
   html, body { background: transparent; }
   #scrim { position: absolute; inset: 0; background: rgba(0,0,0,.45); }
+  /* Drawn in software ([ui] gpu), only the box (#pal) is seen: the window draws this page clipped to it,
+     over the darkened panes and a shadow (lay_over in main.rs). #scrim still takes the clicks beside the box. */
+  html.box-only, .box-only body { background: var(--bg2); }
+  .box-only #scrim { background: none; }
+  .box-only #pal { box-shadow: 0 0 0 1px var(--line); }
   #pal { position: absolute; left: 50%; top: 104px; transform: translateX(-50%); width: min(calc(168 * var(--u)), calc(100vw - 32px));
          max-height: calc(100vh - 136px); display: flex; flex-direction: column; background: var(--bg2);
          border-radius: 12px; box-shadow: 0 0 0 1px var(--line), 0 24px 64px rgba(0,0,0,.6), 0 2px 8px rgba(0,0,0,.4); }
@@ -279,6 +284,7 @@ function render() {
     list.appendChild(row);
     if (idx === sel) row.scrollIntoView({ block: "nearest" });
   }
+  tellBox();
 }
 
 const current = () => items.filter((i) => !i.group)[sel];
@@ -340,6 +346,22 @@ window.addEventListener("keydown", (e) => {
   else if (e.key === "Backspace" && e.ctrlKey) { e.preventDefault(); kill(current()); }
 }, true);
 $("scrim").addEventListener("mousedown", () => invoke("palette_close"));
+
+// where the box is, when the window draws the page clipped to it
+const boxOnly = !!window.__TELEPORTTY_BOX_ONLY;
+document.documentElement.classList.toggle("box-only", boxOnly);
+let boxTold = "";
+function tellBox() {
+  if (!boxOnly) return;
+  const pal = $("pal"), r = pal.getBoundingClientRect();
+  const box = { x: r.x, y: r.y, w: r.width, h: r.height, r: parseFloat(getComputedStyle(pal).borderTopLeftRadius) || 0 };
+  const text = JSON.stringify(box);
+  if (text === boxTold) return;
+  boxTold = text;
+  invoke("palette_box", box);
+}
+new ResizeObserver(tellBox).observe($("pal"));
+window.addEventListener("resize", tellBox);
 window.addEventListener("focus", () => q.focus());
 
 listen("update", (e) => { upd = e.payload; build(); });
@@ -351,6 +373,7 @@ listen("palette_open", (e) => {
   setMode(e.payload.mode);
   q.focus();
   load();
+  tellBox();
 });
 // the workspace changed (here or on another machine)
 listen("windows", () => invoke("win_list").then((w) => { wins = w; build(); }));

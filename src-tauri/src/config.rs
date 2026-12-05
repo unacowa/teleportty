@@ -20,6 +20,9 @@
 //! family = "Hack"
 //! size   = 13
 //!
+//! [ui]
+//! gpu = "sites"               # who renders with the GPU: "sites" (site panes only), "off" (nothing), "on" (everything)
+//!
 //! [ui.font]                   # the app's own text: tab bar, palette, pane labels, lists
 //! family = "Noto Sans"
 //! size   = 13                 # 10 to 24; heights and widths follow from it
@@ -100,6 +103,18 @@ fn ui_unit(size: f64) -> f64 {
 const BAR_UNITS: f64 = 10.0;
 pub const DEFAULT_BAR_H: f64 = 40.0;
 
+/// Which webviews render with the GPU (`[ui] gpu`). An accelerated webview
+/// keeps several buffers of its own size in GPU memory, also while hidden.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Gpu {
+    /// site panes only; the app's own pages are drawn in software
+    Sites,
+    /// no webview
+    Off,
+    /// every webview (WebKitGTK's default)
+    On,
+}
+
 pub struct Config {
     pub keys: Vec<(String, String, String)>,
     /// colour of the hairline between panes (the window background)
@@ -119,6 +134,8 @@ pub struct Config {
     pub ssh_keepalive: bool,
     /// keep and show what the programs in the panes report (OSC 7501, OSC 9;4)
     pub program_status: bool,
+    /// which webviews render with the GPU
+    pub gpu: Gpu,
 }
 
 #[derive(Deserialize, Default)]
@@ -363,7 +380,19 @@ pub fn load() -> Config {
     // built-in families always stay as the fallback
     let mut ui_family: Option<String> = None;
     let mut ui_size = UI_SIZE;
+    let mut gpu = Gpu::Sites;
     for (name, value) in &file.ui {
+        if name == "gpu" {
+            match value.as_str() {
+                Some("sites") => gpu = Gpu::Sites,
+                Some("off") => gpu = Gpu::Off,
+                Some("on") => gpu = Gpu::On,
+                _ => warn(format!(
+                    "[ui] gpu = {value} is not usable (write \"sites\", \"off\" or \"on\"; using the default)"
+                )),
+            }
+            continue;
+        }
         let toml::Value::Table(font) = value else {
             warn(format!("[ui] {name} is not a known entry (ignored)"));
             continue;
@@ -512,5 +541,6 @@ pub fn load() -> Config {
         ssh_reconnect,
         ssh_keepalive,
         program_status,
+        gpu,
     }
 }

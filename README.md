@@ -291,7 +291,7 @@ dashboard) the line-editing keys of a terminal work:
 `~/.config/teleportty/config.toml` (or the file named by `TELEPORTTY_CONFIG`):
 keys, a colour theme by name, three theme colours, how much the inactive panes are dimmed, the terminal font (`[font]`), the interface font
 (`[ui.font]`: family and base size of the tab bar, palette and lists, apart
-from the terminal's), the command of a new session, reconnection and keep-alive of panes on other machines (`[ssh]`), the program status (`[attention]`), and the update check. See [docs/config.example.toml](docs/config.example.toml).
+from the terminal's), which views are drawn with the GPU (`[ui] gpu`), the command of a new session, reconnection and keep-alive of panes on other machines (`[ssh]`), the program status (`[attention]`), and the update check. See [docs/config.example.toml](docs/config.example.toml).
 The file is read at start and is never shared.
 
 No frame marks the active pane. In a tab with several panes, the terminal and
@@ -301,6 +301,28 @@ and lose some colour (`[theme] inactive_opacity`, 0.5 to 1.0, default 0.7;
 its tab is never dimmed. The active pane is the one the tab has its focus on:
 it stays as it is while the palette is open or another application has the
 keyboard. Site panes are external pages and are never dimmed.
+
+### GPU memory
+
+WebKitGTK gives every view that it draws with the GPU several pictures of the
+view's size in GPU memory, and keeps them while the view is hidden (a pane in
+another tab, the closed palette) and after it has become smaller. With a few
+tabs on a 4K screen that is well over 1 GB. So teleportty draws its own views
+(tab bar, palette, window and session lists, terminals) in software; they are
+text and need no GPU. Site panes keep the GPU: a web page may need it for
+video or WebGL.
+
+```toml
+[ui]
+gpu = "sites"   # the default; "off": site panes in software too; "on": every view with the GPU
+```
+
+Measured with 4 panes, 2 more tabs and the palette opened once, on a 4K
+screen: 1673 MiB of GPU memory with `"on"`, 10 MiB with `"sites"` (no site
+pane open); main memory went from about 710 to about 890 MiB. A burst of
+terminal output cost the same CPU time either way in that test; very heavy
+output and scrolling may cost somewhat more in software. If the terminals feel
+slower on your machine, `gpu = "on"` gives back the old behaviour.
 
 ### Colour themes
 

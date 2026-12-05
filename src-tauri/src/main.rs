@@ -1451,10 +1451,91 @@ fn focused_label(app: &AppHandle, os: &str) -> Option<String> {
     }
 }
 
+/// Software rendering (`[ui] gpu`). An accelerated webview holds tens of
+/// MiB of GPU memory plus several buffers of its own size, keeps them while
+/// hidden and after it has shrunk; a software one holds none.
+///
+/// WebKitGTK takes the choice only before the first load of a view (set
+/// later, the view stays black), and the view is made and loaded in one step
+/// far below us. So a hook on GTK's "parent-set" signal, which is emitted
+/// when the new view is put into its window and before it loads, sets it.
+#[cfg(target_os = "linux")]
+mod software {
+    use gtk::glib::{self, gobject_ffi, prelude::*, translate::*};
+    use std::cell::Cell;
+    use webkit2gtk::{HardwareAccelerationPolicy, SettingsExt, WebViewExt};
+
+    thread_local! {
+        /// the webview being made on this (the main) thread is to be drawn in software
+        static WANTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    unsafe extern "C" fn hook(
+        _hint: *mut gobject_ffi::GSignalInvocationHint,
+        n_values: u32,
+        values: *const gobject_ffi::GValue,
+        _data: glib::ffi::gpointer,
+    ) -> glib::ffi::gboolean {
+        if n_values > 0 && WANTED.with(|w| w.get()) {
+            // the first value of an emission is the object it is emitted on
+            let object: Option<glib::Object> = from_glib_none(gobject_ffi::g_value_get_object(values));
+            let settings = object.and_then(|o| o.downcast::<webkit2gtk::WebView>().ok()).and_then(|v| v.settings());
+            if let Some(settings) = settings {
+                settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
+            }
+        }
+        glib::ffi::GTRUE // stay installed
+    }
+
+    /// Once, on the main thread, after GTK has started.
+    pub fn install() {
+        unsafe {
+            let signal = gobject_ffi::g_signal_lookup(c"parent-set".as_ptr(), gtk::Widget::static_type().into_glib());
+            if signal != 0 {
+                gobject_ffi::g_signal_add_emission_hook(signal, 0, Some(hook), std::ptr::null_mut(), None);
+            }
+        }
+    }
+
+    /// Run `make`, which makes one webview, on the main thread.
+    pub fn making<T>(software: bool, make: impl FnOnce() -> T) -> T {
+        WANTED.with(|w| w.set(software));
+        let made = make();
+        WANTED.with(|w| w.set(false));
+        made
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod software {
+    pub fn install() {}
+    pub fn making<T>(_software: bool, make: impl FnOnce() -> T) -> T {
+        make()
+    }
+}
+
+/// Add a webview to `window`; `software`: drawn without the GPU. Like
+/// `add_child`, it returns when the webview is there.
+fn add_webview(
+    window: &tauri::Window,
+    builder: WebviewBuilder<tauri::Wry>,
+    position: LogicalPosition<f64>,
+    size: LogicalSize<f64>,
+    software: bool,
+) -> Option<Webview> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let target = window.clone();
+    // (on the main thread this runs at once)
+    let _ = window.run_on_main_thread(move || {
+        let made = software::making(software, || target.add_child(builder, position, size));
+        let _ = tx.send(made.ok());
+    });
+    rx.recv().ok().flatten()
+}
+
 /// Show or hide the palette of OS window `os`, the launcher laid over the
-/// panes. It is one webview that lives as long as the window. Webviews stack
-/// in the order they were added, so showing it puts it back on top
-/// (reparent). `mode`: what it opens with ("" the launcher itself;
+/// panes. It is one webview that lives as long as the window, and is drawn
+/// above the others (`palette_raise`, `lay_over`). `mode`: what it opens with ("" the launcher itself;
 /// "open_window", "new_window", "rename_window", "delete_window", "move_tab").
 fn palette_set(app: &AppHandle, os: &str, open: bool, mode: &str) {
     let was = {
@@ -1484,15 +1565,140 @@ fn palette_set(app: &AppHandle, os: &str, open: bool, mode: &str) {
 }
 
 fn palette_raise(app: &AppHandle, os: &str) {
-    let (Some(palette), Some(window)) = (app.get_webview(&chrome(os, "palette")), app.get_window(os))
-    else {
-        return;
-    };
+    let Some(palette) = app.get_webview(&chrome(os, "palette")) else { return };
     let (w, h) = window_size(app, os).unwrap_or(DEFAULT_SIZE);
-    let _ = palette.reparent(&window);
+    if app.state::<config::Config>().gpu == config::Gpu::On {
+        // drawn with the GPU, it is transparent and not laid over by `lay_over`: webviews stack
+        // in the order they were added, so adding it again puts it on top
+        if let Some(window) = app.get_window(os) {
+            let _ = palette.reparent(&window);
+        }
+    }
     let _ = palette.set_position(LogicalPosition::new(0.0, 0.0));
     let _ = palette.set_size(LogicalSize::new(w, h));
+    // the pointer goes by the order of the GDK windows: above the panes added since
+    #[cfg(target_os = "linux")]
+    let _ = palette.with_webview(|platform| {
+        use gtk::prelude::WidgetExt;
+        let widget = platform.inner();
+        if let Some(window) = widget.window() {
+            window.raise();
+        }
+        widget.queue_draw();
+    });
 }
+
+/// Where the box of the palette is in its page, by OS window: x, y, width,
+/// height, corner radius (CSS px). The page tells it (`palette_box`).
+static PALETTE_BOX: Mutex<BTreeMap<String, [f64; 5]>> = Mutex::new(BTreeMap::new());
+/// how much the palette darkens what is under it
+const SCRIM: f64 = 0.45;
+
+/// From the palette: its box is here now.
+#[tauri::command]
+fn palette_box(webview: Webview, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let rect = [x, y, w, h, r];
+    if !rect.iter().all(|n| n.is_finite() && *n >= 0.0) {
+        return;
+    }
+    PALETTE_BOX.lock().unwrap().insert(os_of(&webview), rect);
+    #[cfg(target_os = "linux")]
+    let _ = webview.with_webview(|platform| gtk::prelude::WidgetExt::queue_draw(&platform.inner()));
+}
+
+/// Lay the palette of OS window `os` over the other webviews of its window:
+/// they are darkened, and of the palette's page only its box is drawn, over
+/// a shadow.
+///
+/// The page cannot do this itself with a transparent background: a webview
+/// drawn in software that has one shows only the parts that changed last
+/// (WebKitGTK 2.54 clears the whole picture for every frame and repaints
+/// only what changed). So the webview is opaque, and the window's container
+/// draws it clipped to the box. The container also decides the order: GTK
+/// draws its children in the order they were added, and panes are added
+/// after the palette. (Not for a webview drawn with the GPU: that one does
+/// not keep to the clip, and can be transparent.)
+#[cfg(target_os = "linux")]
+fn lay_over(palette: &Webview, os: &str) {
+    use gtk::cairo;
+    fn rounded(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let r = r.min(w / 2.0).min(h / 2.0);
+        cr.new_sub_path();
+        cr.arc(x + w - r, y + r, r, -FRAC_PI_2, 0.0);
+        cr.arc(x + w - r, y + h - r, r, 0.0, FRAC_PI_2);
+        cr.arc(x + r, y + h - r, r, FRAC_PI_2, PI);
+        cr.arc(x + r, y + r, r, PI, PI + FRAC_PI_2);
+        cr.close_path();
+    }
+    fn draw(parent: &gtk::Container, palette: &gtk::Widget, rect: Option<[f64; 5]>, cr: &cairo::Context) -> Result<(), cairo::Error> {
+        use gtk::prelude::*;
+        cr.save()?;
+        cr.set_source_rgba(0.0, 0.0, 0.0, SCRIM);
+        cr.paint()?;
+        cr.restore()?;
+        let Some([x, y, w, h, r]) = rect else { return Ok(()) };
+        let at = palette.allocation();
+        let (x, y) = (x + at.x() as f64, y + at.y() as f64);
+        // a soft shadow below the box: wider and fainter step by step
+        cr.save()?;
+        for step in (1..=16).rev() {
+            let d = step as f64 * 3.0;
+            rounded(cr, x - d, y - d + 20.0, w + 2.0 * d, h + 2.0 * d, r + d);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.03);
+            cr.fill()?;
+        }
+        cr.restore()?;
+        // (one pixel more: the line the page draws around its box)
+        cr.save()?;
+        rounded(cr, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r + 1.0);
+        cr.clip();
+        parent.propagate_draw(palette, cr);
+        cr.restore()
+    }
+    fn accelerated(widget: &gtk::Widget) -> bool {
+        use gtk::prelude::*;
+        use webkit2gtk::{HardwareAccelerationPolicy, SettingsExt, WebViewExt};
+        widget
+            .downcast_ref::<webkit2gtk::WebView>()
+            .and_then(WebViewExt::settings)
+            .is_some_and(|settings| settings.hardware_acceleration_policy() != HardwareAccelerationPolicy::Never)
+    }
+    let os = os.to_string();
+    let _ = palette.with_webview(move |platform| {
+        use gtk::prelude::*;
+        let palette: gtk::Widget = platform.inner().upcast();
+        let Some(parent) = palette.parent().and_then(|p| p.downcast::<gtk::Container>().ok()) else { return };
+        let palette = palette.downgrade();
+        parent.connect_draw(move |parent, cr| {
+            let children = parent.children();
+            let palette = palette.upgrade().filter(|p| children.contains(p) && p.is_visible());
+            for child in children.iter().filter(|c| Some(*c) != palette.as_ref()) {
+                parent.propagate_draw(child, cr);
+                if palette.is_some() && child.is_visible() && accelerated(child) {
+                    // GDK puts a webview drawn with the GPU (a site) under this picture, which
+                    // still has the window's background there: take that away, or the
+                    // darkening below would be laid over the background instead of the site
+                    let at = child.allocation();
+                    let _ = cr.save();
+                    cr.rectangle(at.x() as f64, at.y() as f64, at.width() as f64, at.height() as f64);
+                    cr.set_operator(cairo::Operator::Clear);
+                    let _ = cr.fill();
+                    let _ = cr.restore();
+                }
+            }
+            if let Some(palette) = palette {
+                let rect = PALETTE_BOX.lock().unwrap().get(&os).copied();
+                let _ = draw(parent, &palette, rect, cr);
+            }
+            // (instead of the container's own drawing)
+            gtk::glib::Propagation::Stop
+        });
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lay_over(_palette: &Webview, _os: &str) {}
 
 /// Bring OS window `os` to the front (as far as the window system lets a
 /// program do that).
@@ -1545,15 +1751,25 @@ fn create_os(app: &AppHandle, plan: &Plan) {
         WebviewBuilder::new(chrome(&plan.os, kind), WebviewUrl::App(file.into()))
             .initialization_script(&config.init_script)
     };
-    let origin = LogicalPosition::new(0.0, 0.0);
-    let _ = window.add_child(page("frame", "frame.html"), origin, LogicalSize::new(w, bar_h()));
-    if let Ok(palette) =
-        window.add_child(page("palette", "palette.html").transparent(true), origin, LogicalSize::new(w, h))
-    {
+    // our own pages need no GPU
+    let software = config.gpu != config::Gpu::On;
+    let add = |builder: WebviewBuilder<tauri::Wry>, size: LogicalSize<f64>| {
+        add_webview(&window, builder, LogicalPosition::new(0.0, 0.0), size, software)
+    };
+    add(page("frame", "frame.html"), LogicalSize::new(w, bar_h()));
+    let palette = match software {
+        // (tells the page that only its box is seen)
+        true => page("palette", "palette.html").initialization_script("window.__TELEPORTTY_BOX_ONLY = true;"),
+        false => page("palette", "palette.html").transparent(true),
+    };
+    if let Some(palette) = add(palette, LogicalSize::new(w, h)) {
         let _ = palette.hide();
+        if software {
+            lay_over(&palette, &plan.os);
+        }
     }
     if !plan.bound {
-        let _ = window.add_child(page("chooser", "windows.html"), origin, LogicalSize::new(w, h));
+        add(page("chooser", "windows.html"), LogicalSize::new(w, h));
     }
     grab_shortcuts(app, &window);
     let handle = app.clone();
@@ -1700,12 +1916,19 @@ fn sync(app: &AppHandle, focus: Focus) {
                 .find(|(i, _)| i == id)
                 .map(|(_, r)| *r)
                 .unwrap_or(pane_area(plan.size));
+            let site = matches!(pane, Pane::Site { .. });
             let mut builder = WebviewBuilder::new(&lbl, url);
-            if !matches!(pane, Pane::Site { .. }) {
+            if !site {
                 // our own pages get the user's colours and keys; sites get nothing
                 builder = builder.initialization_script(&config.init_script);
             }
-            let _ = window.add_child(builder, LogicalPosition::new(r.x, r.y), LogicalSize::new(r.w, r.h));
+            // a site may need the GPU (WebGL, video); our own pages do not
+            let software = match config.gpu {
+                config::Gpu::On => false,
+                config::Gpu::Sites => !site,
+                config::Gpu::Off => true,
+            };
+            add_webview(&window, builder, LogicalPosition::new(r.x, r.y), LogicalSize::new(r.w, r.h), software);
         }
         if let Some(frame) = app.get_webview(&chrome(&plan.os, "frame")) {
             let _ = frame.set_size(LogicalSize::new(plan.size.0, bar_h()));
@@ -3619,11 +3842,12 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             pty_start, pty_write, pty_resize, pane_link, link_retry, pane_focused, pane_state, get_tabs, action, refocus,
             dash_info, dash_sessions, dash_open, dash_kill, open_pane, palette_close, pane_info, pane_attention, pane_title,
-            pane_status,
+            pane_status, palette_box,
             win_list, win_open, win_new, win_rename, win_delete, tab_move,
             update::get_update
         ])
         .setup(move |app| {
+            software::install();
             // makes the OS windows the state asks for: the window list, or
             // the windows named by the command line
             sync(app.handle(), Focus::All);
