@@ -5,22 +5,22 @@
 <link rel="stylesheet" href="vendor/xterm.css">
 <link rel="stylesheet" href="tokens.css">
 <style>
-  /* No border: a 2px accent frame marks the focused pane, the others step back a little. */
+  /* No border and no frame. In a split tab the Rust side tells each pane whether it is the active
+     one (body.active) or not (body.inactive); a pane alone in its tab gets neither. The inactive
+     ones fade toward the background and lose some colour; the label line stays readable. */
   /* The label line follows the interface font; the terminal starts below it. Both start at --inset,
      in line with the first tab of the tab bar. */
   #where { position: absolute; left: var(--inset); right: 16px; top: calc(2 * var(--u)); height: var(--lh); display: flex;
            align-items: center; gap: calc(2 * var(--u)); color: var(--text3); white-space: nowrap; overflow: hidden; }
   #where .note { font: var(--fs-s)/var(--lh-s) var(--ui); color: var(--warn); }
   #term { position: absolute; left: var(--inset); right: 8px; top: calc(9 * var(--u)); bottom: 8px; }
-  body:not(.focused) #term { opacity: .82; }
-  #ring { position: absolute; inset: 0; pointer-events: none; }
-  body.focused #ring { box-shadow: inset 0 0 0 2px var(--accent); }
+  body.active #where { color: var(--text1); }
+  body.inactive #term { opacity: var(--inactive-opacity); filter: var(--inactive-filter); }
 </style>
 </head>
 <body>
 <div id="where" class="id"></div>
 <div id="term"></div>
-<div id="ring"></div>
 <script src="vendor/xterm.js"></script>
 <script src="vendor/addon-fit.js"></script>
 <script src="term.js"></script>

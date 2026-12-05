@@ -174,10 +174,18 @@ current tab and focused pane, its size, and when it was last used here.
 ## Configuration
 
 `~/.config/teleportty/config.toml` (or the file named by `TELEPORTTY_CONFIG`):
-keys, three theme colours, the terminal font (`[font]`), the interface font
+keys, three theme colours, how much the inactive panes are dimmed, the terminal font (`[font]`), the interface font
 (`[ui.font]`: family and base size of the tab bar, palette and lists, apart
 from the terminal's), the command of a new session, and the update check. See [docs/config.example.toml](docs/config.example.toml).
 The file is read at start and is never shared.
+
+No frame marks the active pane. In a tab with several panes, the terminal and
+session-list panes that are not the active one are faded toward the background
+and lose some colour (`[theme] inactive_opacity`, 0.5 to 1.0, default 0.7;
+1.0 turns it off), and the active pane's label is brighter; a pane alone in
+its tab is never dimmed. The active pane is the one the tab has its focus on:
+it stays as it is while the palette is open or another application has the
+keyboard. Site panes are external pages and are never dimmed.
 
 The state is in `~/.local/state/teleportty/v2`: `workspaces/UUID.json` holds
 what is shared about a workspace (its windows), `local/UUID.json` what belongs

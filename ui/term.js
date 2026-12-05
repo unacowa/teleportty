@@ -110,13 +110,22 @@ term.onData((data) => {
 });
 term.onResize(({ cols, rows }) => invoke("pty_resize", { cols, rows }));
 window.addEventListener("resize", refit);
+// Taking the keyboard makes this the active pane of its tab (Rust side).
 window.addEventListener("focus", () => {
-  document.body.classList.add("focused");
   term.focus();
   invoke("pane_focused");
 });
-window.addEventListener("blur", () => document.body.classList.remove("focused"));
+
+// Active / inactive pane of a split: decided by the Rust side (the tab's
+// focus), not by the keyboard focus, so the palette or another application
+// taking the keyboard changes nothing here.
+function showState(state) {
+  document.body.classList.toggle("active", state === "active");
+  document.body.classList.toggle("inactive", state === "inactive");
+}
+window.__TAURI__.event.listen("panes", (e) => { if (myLabel in e.payload) showState(e.payload[myLabel]); });
+invoke("pane_state").then(showState);
 
 refit();
 start();
-if (document.hasFocus()) { document.body.classList.add("focused"); term.focus(); }
+if (document.hasFocus()) term.focus();

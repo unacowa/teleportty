@@ -20,6 +20,7 @@
   --ui-base:"Noto Sans CJK JP","Noto Sans",system-ui,sans-serif; --ui:var(--ui-base);
   --mono:"Hack",ui-monospace,monospace;
   --fs:13px; --u:4px;
+  --inactive-opacity:.7; --inactive-filter:saturate(.6);  /* inactive panes of a split ([theme] inactive_opacity) */
   --fs-s:calc(var(--fs) * 12 / 13); --fs-l:calc(var(--fs) * 16 / 13);          /* labels, keys / palette input */
   --lh:calc(5 * var(--u)); --lh-s:calc(4 * var(--u)); --lh-l:calc(6 * var(--u)); /* their line heights */
   --bar-h:calc(10 * var(--u));           /* tab bar (the Rust side places the panes below the same height) */

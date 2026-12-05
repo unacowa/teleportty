@@ -1296,6 +1296,35 @@ fn settle(inner: &mut Inner) {
     }
 }
 
+/// How every pane page marks itself, by webview label: "single" (alone in its
+/// tab: nothing is marked), "active" (the pane its split tab has the focus
+/// on) or "inactive" (the others: dimmed). It follows the model and not the
+/// keyboard focus: the palette, the window list or another application taking
+/// the keyboard leaves it as it is.
+fn pane_states(inner: &Inner) -> HashMap<String, &'static str> {
+    let mut out = HashMap::new();
+    for t in inner.ws.windows.iter().flat_map(|w| &w.tabs) {
+        let mut leaves = Vec::new();
+        t.layout.leaves(&mut leaves);
+        let split = leaves.len() > 1;
+        for (id, pane) in &leaves {
+            let state = match (split, *id == t.focus) {
+                (false, _) => "single",
+                (true, true) => "active",
+                (true, false) => "inactive",
+            };
+            out.insert(label(*id, pane), state);
+        }
+    }
+    out
+}
+
+/// Tell the pane pages which of them is the active one (sites get nothing:
+/// they have no listener).
+fn emit_panes(app: &AppHandle, states: HashMap<String, &'static str>) {
+    let _ = app.emit("panes", states);
+}
+
 /// Tell every tab bar what it shows.
 fn emit_tabs(app: &AppHandle) {
     let payloads: Vec<TabsPayload> = {
@@ -1449,7 +1478,7 @@ fn sync(app: &AppHandle, focus: Focus) {
         .keys()
         .filter_map(|os| Some((os.clone(), window_size(app, os)?)))
         .collect();
-    let (plans, files, reaped, publish, changed) = {
+    let (plans, files, reaped, publish, changed, states) = {
         let shared = app.state::<Shared>();
         let mut inner = shared.0.lock().unwrap();
         inner.prune();
@@ -1501,7 +1530,7 @@ fn sync(app: &AppHandle, focus: Focus) {
             inner.index_dirty = false;
         }
         let publish = inner.index_dirty || !inner.dirty.is_empty();
-        (plans, files, reaped, publish, changed)
+        (plans, files, reaped, publish, changed, pane_states(&inner))
     };
 
     for mut p in reaped {
@@ -1616,6 +1645,7 @@ fn sync(app: &AppHandle, focus: Focus) {
             }
         }
     }
+    emit_panes(app, states);
     if changed {
         // the window lists (the start list, the palettes) show the workspace
         let _ = app.emit("windows", ());
@@ -1834,7 +1864,7 @@ fn os_of(webview: &Webview) -> String {
 fn pane_focused(app: AppHandle, webview: Webview, state: State<Shared>) -> Result<(), String> {
     let id = pane_id(&webview)?;
     let os = os_of(&webview);
-    let payload = {
+    let (payload, states) = {
         let mut inner = state.0.lock().unwrap();
         if let Some(win) = inner.win_of_os(&os) {
             if let Some(t) = inner.current(&win) {
@@ -1844,10 +1874,17 @@ fn pane_focused(app: AppHandle, webview: Webview, state: State<Shared>) -> Resul
             }
         }
         settle(&mut inner);
-        tabs_payload(&inner, &os)
+        (tabs_payload(&inner, &os), pane_states(&inner))
     };
     let _ = app.emit_to(payload.to.clone(), "tabs", payload);
+    emit_panes(&app, states);
     Ok(())
+}
+
+/// What a pane page asks when it loads: how it marks itself (see `pane_states`).
+#[tauri::command]
+fn pane_state(webview: Webview, state: State<Shared>) -> &'static str {
+    pane_states(&state.0.lock().unwrap()).get(webview.label()).copied().unwrap_or("single")
 }
 
 /// Give the keyboard focus back to where it belongs (the tab bar never
@@ -2934,7 +2971,7 @@ fn main() {
     }
     builder
         .invoke_handler(tauri::generate_handler![
-            pty_start, pty_write, pty_resize, pane_focused, get_tabs, action, refocus,
+            pty_start, pty_write, pty_resize, pane_focused, pane_state, get_tabs, action, refocus,
             dash_info, dash_sessions, dash_open, dash_kill, open_pane, palette_close, pane_info, pane_attention, pane_title,
             win_list, win_open, win_new, win_rename, win_delete, tab_move,
             update::get_update

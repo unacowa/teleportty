@@ -13,6 +13,7 @@
 //! background = "#0f1011"
 //! foreground = "#ededef"
 //! accent     = "#8fa6ff"
+//! inactive_opacity = 0.7      # the panes of a split that are not the active one; 0.5 to 1.0 (1.0: not dimmed)
 //!
 //! [font]                      # the terminal's text
 //! family = "Hack"
@@ -68,6 +69,10 @@ type Rgb = (u8, u8, u8);
 const BACKGROUND: Rgb = (0x0f, 0x10, 0x11);
 const FOREGROUND: Rgb = (0xed, 0xed, 0xef);
 const ACCENT: Rgb = (0x8f, 0xa6, 0xff);
+/// The panes of a split that are not the active one are faded toward the
+/// background by this much, and lose some of their colour.
+const INACTIVE_OPACITY: f64 = 0.7;
+const INACTIVE_SATURATION: f64 = 0.6;
 
 /// The interface is laid out on a grid of `--u` (4px at the default size of
 /// 13px); the unit follows the interface font size, in whole pixels.
@@ -99,7 +104,7 @@ struct File {
     #[serde(default)]
     keys: HashMap<String, String>,
     #[serde(default)]
-    theme: HashMap<String, String>,
+    theme: HashMap<String, toml::Value>,
     #[serde(default)]
     font: HashMap<String, toml::Value>,
     #[serde(default)]
@@ -262,15 +267,27 @@ pub fn load() -> Config {
 
     let color = |name: &str, default: Rgb| match file.theme.get(name) {
         None => default,
-        Some(text) => parse_color(text).unwrap_or_else(|| {
-            warn(format!("[theme] {name} = \"{text}\" is not a colour (write #rrggbb; using the default)"));
+        Some(value) => value.as_str().and_then(parse_color).unwrap_or_else(|| {
+            warn(format!("[theme] {name} = {value} is not a colour (write \"#rrggbb\"; using the default)"));
             default
         }),
     };
     let (bg, fg, accent) =
         (color("background", BACKGROUND), color("foreground", FOREGROUND), color("accent", ACCENT));
+    let inactive_opacity = match file.theme.get("inactive_opacity") {
+        None => INACTIVE_OPACITY,
+        Some(v) => match v.as_float().or(v.as_integer().map(|i| i as f64)) {
+            Some(n) if (0.5..=1.0).contains(&n) => n,
+            _ => {
+                warn(format!(
+                    "[theme] inactive_opacity = {v} is not usable (a number from 0.5 to 1.0; using the default)"
+                ));
+                INACTIVE_OPACITY
+            }
+        },
+    };
     for name in file.theme.keys() {
-        if !matches!(name.as_str(), "background" | "foreground" | "accent") {
+        if !matches!(name.as_str(), "background" | "foreground" | "accent" | "inactive_opacity") {
             warn(format!("[theme] {name} is not a known entry (ignored)"));
         }
     }
@@ -362,6 +379,12 @@ pub fn load() -> Config {
         // the type scale and every height in ui/tokens.css follow from these two
         ("--fs", format!("{ui_size}px")),
         ("--u", format!("{unit}px")),
+        // the inactive panes of a split (1.0: left as they are, colour included)
+        ("--inactive-opacity", format!("{inactive_opacity}")),
+        (
+            "--inactive-filter",
+            if inactive_opacity < 1.0 { format!("saturate({INACTIVE_SATURATION})") } else { "none".to_string() },
+        ),
     ];
     if let Some(f) = &ui_family {
         // a CSS string: backslash and quote escaped; put before the built-in families

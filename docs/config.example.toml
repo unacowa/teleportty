@@ -25,6 +25,9 @@
 # background = "#0f1011"
 # foreground = "#ededef"
 # accent     = "#8fa6ff"
+# In a tab with several panes, the ones that are not the active one are faded toward the background
+# (and lose some colour). 0.5 to 1.0; 1.0 leaves them as they are. Site panes are never dimmed.
+# inactive_opacity = 0.7
 
 [font]
 # The terminal's text. family is the name of an installed font (shown in monospace if it is missing). size is 6 to 72.

@@ -6,8 +6,8 @@
 <style>
   /* The full list: for looking over every session and tidying up. Opened from the palette. */
   html, body { overflow: auto; }
-  #ring { position: fixed; inset: 0; pointer-events: none; }
-  body.focused #ring { box-shadow: inset 0 0 0 2px var(--accent); }
+  /* an inactive pane of a split (the Rust side says which: see term.js) fades like a terminal */
+  body.inactive main { opacity: var(--inactive-opacity); filter: var(--inactive-filter); }
   main { max-width: calc(224 * var(--u)); margin: 0 auto; padding: calc(6 * var(--u)) calc(8 * var(--u)); }
   h2 { font-size: var(--fs-s); line-height: var(--lh-s); font-weight: 400; color: var(--text3); margin: calc(6 * var(--u)) 0 calc(2 * var(--u)); }
   button { font: inherit; color: var(--text1); background: var(--bg2); border: 0; border-radius: var(--r-in);
@@ -57,7 +57,6 @@
   </div>
   <div id="err"></div>
 </main>
-<div id="ring"></div>
 <script>
 const { invoke } = window.__TAURI__.core;
 const $ = (id) => document.getElementById(id);
@@ -152,9 +151,12 @@ for (const id of ["host", "session"]) $(id).addEventListener("keydown", (e) => {
 $("url").addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
 
 // coming back to the dashboard: the sessions may have changed meanwhile
-window.addEventListener("focus", () => { document.body.classList.add("focused"); invoke("pane_focused"); load(); });
-window.addEventListener("blur", () => document.body.classList.remove("focused"));
-if (document.hasFocus()) document.body.classList.add("focused");
+window.addEventListener("focus", () => { invoke("pane_focused"); load(); });
+// inactive pane of a split: decided by the Rust side, not by the keyboard focus
+const myLabel = window.__TAURI__.webview.getCurrentWebview().label;
+const showState = (state) => document.body.classList.toggle("inactive", state === "inactive");
+window.__TAURI__.event.listen("panes", (e) => { if (myLabel in e.payload) showState(e.payload[myLabel]); });
+invoke("pane_state").then(showState);
 load();
 </script>
 </body>
